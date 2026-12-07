@@ -1,0 +1,322 @@
+// Caminho vetorial: Bezier cubico desde o primeiro arquivo gravado.
+//
+// Guardar polyline e converter depois custaria o mesmo ajuste de curva mais
+// uma migracao de formato - e migrar desenho que alguem ja salvou e a pior
+// divida possivel num app de desenho.
+//
+// Este arquivo e so matematica: nao conhece pincel, camada nem GPU.
+
+#pragma once
+#include <3ds.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SUB       8      // coordenadas em 1/8 de pixel
+#define NODE_MAX  256
+#define SAMP_MAX  1024
+#define RDP_TOL   1.5f   // px; e o botao de "suavizar" do usuario
+#define CORNER_C  0.5f   // cos 60 graus: virada mais fechada vira quina
+
+typedef struct {
+	s16 x, y;        // posicao, em 1/8 px
+	s16 ix, iy;      // alca de entrada, relativa ao no
+	s16 ox, oy;      // alca de saida, relativa
+	u8  smooth;      // alcas espelhadas
+} Node;
+
+typedef struct {
+	Node *n;
+	u16   count;
+	u8    width;     // px de canvas; nao escala com o caminho
+	u32   rgba;
+	bool  closed;
+} Path;
+
+// ------------------------------------------------------------ geometria
+
+// Distancia ao quadrado de (px,py) ao segmento a-b. Serve para o RDP agora e
+// para escolher caminho no toque depois.
+static float segDist2(float px, float py, float ax, float ay, float bx, float by)
+{
+	float dx = bx - ax, dy = by - ay;
+	float l2 = dx * dx + dy * dy;
+	float ex, ey;
+	if (l2 < 1e-6f) {
+		ex = px - ax; ey = py - ay;
+	} else {
+		float t = ((px - ax) * dx + (py - ay) * dy) / l2;
+		if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+		ex = px - (ax + t * dx); ey = py - (ay + t * dy);
+	}
+	return ex * ex + ey * ey;
+}
+
+// Quantos pedacos para achatar o segmento entre dois nos. A corda e um
+// palpite barato do tamanho: curva mais longa, mais pedacos.
+static int bezierSteps(const Node *a, const Node *b)
+{
+	float dx = (float)(b->x - a->x) / SUB, dy = (float)(b->y - a->y) / SUB;
+	int   s  = (int)(sqrtf(dx * dx + dy * dy) / 3.0f);
+	if (s < 4)  s = 4;
+	if (s > 24) s = 24;
+	return s;
+}
+
+static void bezierPoint(const Node *a, const Node *b, float t, float *ox, float *oy)
+{
+	float p0x = (float)a->x / SUB,              p0y = (float)a->y / SUB;
+	float p1x = (float)(a->x + a->ox) / SUB,    p1y = (float)(a->y + a->oy) / SUB;
+	float p2x = (float)(b->x + b->ix) / SUB,    p2y = (float)(b->y + b->iy) / SUB;
+	float p3x = (float)b->x / SUB,              p3y = (float)b->y / SUB;
+	float u = 1.0f - t;
+	float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+	*ox = w0 * p0x + w1 * p1x + w2 * p2x + w3 * p3x;
+	*oy = w0 * p0y + w1 * p1y + w2 * p2y + w3 * p3y;
+}
+
+// -------------------------------------------------------------- captura
+
+// Ramer-Douglas-Peucker. Recursivo: a profundidade e limitada pelo numero de
+// amostras, que e limitado por SAMP_MAX.
+static void rdp(const float *x, const float *y, int i0, int i1, float tol2, u8 *keep)
+{
+	if (i1 <= i0 + 1) return;
+	int   worst = -1;
+	float wd    = 0.0f;
+	for (int i = i0 + 1; i < i1; i++) {
+		float d = segDist2(x[i], y[i], x[i0], y[i0], x[i1], y[i1]);
+		if (d > wd) { wd = d; worst = i; }
+	}
+	if (worst < 0 || wd <= tol2) return;
+	keep[worst] = 1;
+	rdp(x, y, i0, worst, tol2, keep);
+	rdp(x, y, worst, i1, tol2, keep);
+}
+
+// Amostras do toque -> caminho Bezier. Dois passos de livro: decimar com RDP,
+// depois tirar as alcas por Catmull-Rom. O ajuste de Schneider daria menos
+// nos pela mesma forma, e sao ~150 linhas; fica para um comando "simplificar"
+// se a contagem de nos incomodar.
+static bool pathFit(Path *p, const float *x, const float *y, int n,
+                    float tol, u8 width, u32 rgba)
+{
+	if (n < 2) return false;
+
+	u8 keep[SAMP_MAX];
+	memset(keep, 0, (size_t)n);
+	keep[0] = keep[n - 1] = 1;
+	rdp(x, y, 0, n - 1, tol * tol, keep);
+
+	float kx[NODE_MAX], ky[NODE_MAX];
+	int   m = 0;
+	for (int i = 0; i < n && m < NODE_MAX; i++)
+		if (keep[i]) { kx[m] = x[i]; ky[m] = y[i]; m++; }
+	if (m < 2) return false;
+
+	Node *nodes = (Node *)malloc(sizeof(Node) * m);
+	if (!nodes) return false;
+
+	for (int i = 0; i < m; i++) {
+		int   a = i > 0 ? i - 1 : 0, b = i < m - 1 ? i + 1 : m - 1;
+		float tx = (kx[b] - kx[a]) / 6.0f, ty = (ky[b] - ky[a]) / 6.0f;
+
+		bool corner = false;
+		if (i > 0 && i < m - 1) {
+			float ux = kx[i] - kx[a], uy = ky[i] - ky[a];
+			float vx = kx[b] - kx[i], vy = ky[b] - ky[i];
+			float lu = sqrtf(ux * ux + uy * uy), lv = sqrtf(vx * vx + vy * vy);
+			if (lu > 0.001f && lv > 0.001f)
+				corner = ((ux * vx + uy * vy) / (lu * lv)) < CORNER_C;
+		}
+
+		nodes[i].x = (s16)lrintf(kx[i] * SUB);
+		nodes[i].y = (s16)lrintf(ky[i] * SUB);
+		if (corner) {                       // quina fica quina
+			nodes[i].ix = nodes[i].iy = nodes[i].ox = nodes[i].oy = 0;
+			nodes[i].smooth = 0;
+		} else {
+			nodes[i].ox = (s16)lrintf(tx * SUB);
+			nodes[i].oy = (s16)lrintf(ty * SUB);
+			nodes[i].ix = -nodes[i].ox;
+			nodes[i].iy = -nodes[i].oy;
+			nodes[i].smooth = 1;
+		}
+	}
+
+	p->n = nodes; p->count = (u16)m;
+	p->width = width; p->rgba = rgba; p->closed = false;
+	return true;
+}
+
+static void pathFree(Path *p)
+{
+	free(p->n);
+	p->n = NULL; p->count = 0;
+}
+
+// ------------------------------------------------------------ autoteste
+
+static bool vetorSelfTest(void)
+{
+	float x[SAMP_MAX], y[SAMP_MAX];
+	u8    keep[SAMP_MAX];
+
+	// 1. reta: o RDP tem que deixar so as duas pontas
+	for (int i = 0; i < 20; i++) { x[i] = i * 5.0f; y[i] = i * 2.0f; }
+	memset(keep, 0, 20);
+	keep[0] = keep[19] = 1;
+	rdp(x, y, 0, 19, RDP_TOL * RDP_TOL, keep);
+	int kept = 0;
+	for (int i = 0; i < 20; i++) kept += keep[i];
+	if (kept != 2) return false;
+
+	// 2. tolerancia maior nunca pode guardar mais nos que a menor
+	for (int i = 0; i < 60; i++) {
+		x[i] = i * 2.0f;
+		y[i] = 40.0f * sinf(i * 0.12f);
+	}
+	int prev = 1 << 30;
+	for (float tol = 0.5f; tol <= 8.0f; tol *= 2.0f) {
+		memset(keep, 0, 60);
+		keep[0] = keep[59] = 1;
+		rdp(x, y, 0, 59, tol * tol, keep);
+		int k = 0;
+		for (int i = 0; i < 60; i++) k += keep[i];
+		if (k > prev) return false;
+		prev = k;
+	}
+
+	// 3. a curva ajustada tem que seguir o que foi desenhado: nenhuma
+	//    amostra pode ficar longe da polyline achatada
+	Path p;
+	if (!pathFit(&p, x, y, 60, RDP_TOL, 6, 0x000000)) return false;
+	if (p.count < 3 || p.count > 60) { pathFree(&p); return false; }
+
+	float worst = 0.0f;
+	for (int i = 0; i < 60; i++) {
+		float best = 1e9f, ax = 0, ay = 0;
+		bool  first = true;
+		for (int s = 0; s + 1 < p.count; s++) {
+			int st = bezierSteps(&p.n[s], &p.n[s + 1]);
+			for (int k = 0; k <= st; k++) {
+				float bx, by;
+				bezierPoint(&p.n[s], &p.n[s + 1], (float)k / st, &bx, &by);
+				if (!first) {
+					float d = segDist2(x[i], y[i], ax, ay, bx, by);
+					if (d < best) best = d;
+				}
+				ax = bx; ay = by; first = false;
+			}
+		}
+		if (best > worst) worst = best;
+	}
+	pathFree(&p);
+	return worst < 9.0f;     // 3 px ao quadrado
+}
+
+// ------------------------------------------------------- acerto no toque
+
+// Caixa que contem a curva inteira. Uma Bezier nunca sai do casco convexo
+// dos seus pontos de controle, entao incluir nos e alcas da uma caixa exata -
+// e uma caixa exata e o que torna o pre-filtro seguro.
+static void pathBBox(const Path *p, float *x0, float *y0, float *x1, float *y1)
+{
+	float ax = 1e9f, ay = 1e9f, bx = -1e9f, by = -1e9f;
+	for (int i = 0; i < p->count; i++) {
+		const Node *n = &p->n[i];
+		float cx[3] = { (float)n->x / SUB,
+		                (float)(n->x + n->ix) / SUB,
+		                (float)(n->x + n->ox) / SUB };
+		float cy[3] = { (float)n->y / SUB,
+		                (float)(n->y + n->iy) / SUB,
+		                (float)(n->y + n->oy) / SUB };
+		for (int k = 0; k < 3; k++) {
+			if (cx[k] < ax) ax = cx[k];
+			if (cx[k] > bx) bx = cx[k];
+			if (cy[k] < ay) ay = cy[k];
+			if (cy[k] > by) by = cy[k];
+		}
+	}
+	*x0 = ax; *y0 = ay; *x1 = bx; *y1 = by;
+}
+
+// Distancia ao quadrado do ponto a polyline achatada do caminho.
+static float pathDist2(const Path *p, float px, float py)
+{
+	if (p->count < 2) return 1e9f;
+	float best = 1e9f, ax = 0, ay = 0;
+	bool  first = true;
+	for (int s = 0; s + 1 < p->count; s++) {
+		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+		for (int k = 0; k <= st; k++) {
+			float bx, by;
+			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			if (!first) {
+				float d = segDist2(px, py, ax, ay, bx, by);
+				if (d < best) best = d;
+			}
+			ax = bx; ay = by; first = false;
+		}
+	}
+	return best;
+}
+
+// Caminho mais proximo dentro da folga, ou -1. Forca bruta com pre-filtro de
+// caixa: 500 caminhos x 25 segmentos sao ~12 mil testes, microssegundos.
+// Nenhuma quadtree.
+static int pathPick(const Path *list, int n, float px, float py, float slack)
+{
+	int   hit  = -1;
+	float best = 1e9f;
+	for (int i = 0; i < n; i++) {
+		float tol = list[i].width * 0.5f + slack;
+		float x0, y0, x1, y1;
+		pathBBox(&list[i], &x0, &y0, &x1, &y1);
+		if (px < x0 - tol || px > x1 + tol || py < y0 - tol || py > y1 + tol)
+			continue;
+		float d = pathDist2(&list[i], px, py);
+		if (d <= tol * tol && d < best) { best = d; hit = i; }
+	}
+	return hit;      // empate fica com o mais recente, que esta mais acima
+}
+
+// Autoteste do acerto. Separado porque usa o que vem depois do pathFit.
+static bool pickSelfTest(void)
+{
+	float x[64], y[64];
+	for (int i = 0; i < 60; i++) {
+		x[i] = 20.0f + i * 2.0f;
+		y[i] = 120.0f + 40.0f * sinf(i * 0.12f);
+	}
+
+	Path p;
+	if (!pathFit(&p, x, y, 60, RDP_TOL, 6, 0x000000)) return false;
+
+	// 1. a caixa tem que conter a curva inteira - e o pre-filtro depende disso
+	float x0, y0, x1, y1;
+	pathBBox(&p, &x0, &y0, &x1, &y1);
+	for (int s = 0; s + 1 < p.count; s++) {
+		int st = bezierSteps(&p.n[s], &p.n[s + 1]);
+		for (int k = 0; k <= st; k++) {
+			float bx, by;
+			bezierPoint(&p.n[s], &p.n[s + 1], (float)k / st, &bx, &by);
+			if (bx < x0 - 0.5f || bx > x1 + 0.5f ||
+			    by < y0 - 0.5f || by > y1 + 0.5f) { pathFree(&p); return false; }
+		}
+	}
+
+	// 2. em cima de um no a distancia e zero; longe, nao
+	float on = pathDist2(&p, (float)p.n[1].x / SUB, (float)p.n[1].y / SUB);
+	float off = pathDist2(&p, 300.0f, 10.0f);
+	if (on > 1.0f || off < 100.0f) { pathFree(&p); return false; }
+
+	// 3. escolher acha perto e nao acha longe
+	if (pathPick(&p, 1, (float)p.n[1].x / SUB, (float)p.n[1].y / SUB, 4.0f) != 0) {
+		pathFree(&p); return false;
+	}
+	if (pathPick(&p, 1, 300.0f, 10.0f, 4.0f) != -1) { pathFree(&p); return false; }
+
+	pathFree(&p);
+	return true;
+}

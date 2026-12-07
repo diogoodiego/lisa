@@ -1,0 +1,96 @@
+# 3dsilu
+
+App de ilustração para Nintendo 3DS (homebrew). Camadas raster e vetoriais,
+com a tela de baixo inteira dedicada ao desenho e toda a interface na tela de
+cima.
+
+**Em construção.** O MVP raster está funcionando; a parte vetorial está no
+meio. O que falta, com detalhe, está no [roadmap](MVP.md#roadmap).
+
+## O que já funciona
+
+- Canvas 320×240 1:1 na tela de baixo, três camadas compostas pela GPU
+- Pincel redondo com máscara pré-calculada e interpolação de traço
+- Borracha por alpha, paleta HSV com matiz e 16 swatches
+- Desfazer/refazer em 16 passos, com três naturezas (pixels, caminhos, nós)
+- Camada vetorial: o traço vira caminho Bézier, com seleção e edição de nós
+- Lupa de 4× na tela de cima enquanto se seleciona ou edita nós
+- Imagem de referência carregada do cartão
+- Exportar PNG, salvar projeto com autosave e gravação atômica
+
+## Requisitos
+
+- **Console**: 3DS com firmware modificado (Luma3DS) e o Homebrew Launcher
+- **Emulador**: [Azahar](https://azahar-emu.org/) abre o `.3dsx` direto
+- **Build**: [devkitPro](https://devkitpro.org/) com `3ds-dev`, mais
+  `3ds-libpng` (`pacman -S 3ds-libpng`)
+
+## Compilar
+
+```sh
+make
+```
+
+No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
+`DEVKITPRO` no ambiente:
+
+```sh
+/c/devkitPro/msys2/usr/bin/bash.exe -lc 'cd /c/dev/3dsilu && make'
+```
+
+## Controles
+
+A mão direita segura a stylus, então tudo que se usa a todo momento fica à
+esquerda.
+
+### Desenhando
+
+| Botão | Ação |
+|---|---|
+| Touch | desenhar |
+| D-pad ↑/↓ | tamanho do pincel |
+| D-pad ←/→ | trocar de camada |
+| L / R | desfazer / refazer |
+| B | borracha |
+| Select | paleta |
+| Y | modo seleção (só em camada vetorial) |
+| A | salvar projeto |
+| X | exportar PNG |
+| Start | sair |
+
+### Modo seleção
+
+| Botão | Ação |
+|---|---|
+| Touch | aproxima o cursor e seleciona o caminho sob ele |
+| Circle Pad | cursor fino |
+| A | entra no modo nós |
+| B / Y | volta a desenhar |
+
+### Modo nós
+
+| Botão | Ação |
+|---|---|
+| **L / R** | **nó anterior / próximo ao longo do caminho** |
+| A | pega / solta o nó ou a alça sob o cursor |
+| D-pad | empurra 1 px o que está pego |
+| Circle Pad | cursor fino |
+| B | cancela o arraste; sem arraste, volta à seleção |
+
+O `L`/`R` andando pela sequência de nós existe para dispensar a mira: numa
+tela resistiva de 320×240, sem hover e com um toque só, acertar um nó de 5 px
+seria a pior parte do app.
+
+## Arquivos
+
+- `source/` — o app
+- `MVP.md` — escopo, arquitetura, decisões com o porquê, e o roadmap
+- `spike-upload/` — programa mínimo que validou o caminho CPU → textura
+
+## Onde os desenhos ficam
+
+No cartão SD, em `sdmc:/3dsilu/`:
+
+- `projeto.ilu` — as camadas, com os caminhos vetoriais
+- `desenhoNNN.png` — exportações
+- `referencia.png` — se existir, aparece na tela de cima

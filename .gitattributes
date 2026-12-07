@@ -1,0 +1,3 @@
+# O make do MSYS engasga com Makefile em CRLF: fonte sempre em LF.
+* text=auto eol=lf
+*.png binary

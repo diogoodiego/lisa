@@ -1,0 +1,1207 @@
+// 3dsilu - passos 3 a 6: pincel, desfazer, camadas, paleta e borracha.
+//
+// Canvas 320x240 1:1 na tela de baixo. Cada camada e um buffer RGBA8 linear
+// no canto superior esquerdo de uma textura 512x256; a GPU compoe as tres.
+// O caminho CPU->textura foi validado em spike-upload/: FLIP_VERT(0), bytes
+// em A,B,G,R.
+
+#include <3ds.h>
+#include <citro2d.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "paleta.h"
+#include "pngout.h"
+#include "ref.h"
+#include "proj.h"
+#include "vetor.h"
+#include <sys/stat.h>
+
+#define CANVAS_W 320
+#define CANVAS_H 240
+#define TEX_W    512
+#define TEX_H    256
+
+#define NLAYERS  3
+#define MAX_R    32
+#define MASK_DIM (2 * MAX_R + 1)
+#define UNDO_MAX 16
+#define PATHS_MAX 512
+
+#define EMA      0.6f   // suavizacao do toque; o resto do tremor e da mao
+
+#define RGBA8(r, g, b, a) \
+	(((u32)(r) << 24) | ((u32)(g) << 16) | ((u32)(b) << 8) | (u32)(a))
+
+#define TRANSFER_FLAGS                                      \
+	(GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |   \
+	 GX_TRANSFER_FLIP_VERT(0) |                             \
+	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |         \
+	 GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |        \
+	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct {
+	u32      *px;          // stride TEX_W, so 320x240 em uso
+	C3D_Tex   tex;
+	C2D_Image img;
+	u8        kind;
+	Path      path[PATHS_MAX];
+	u16       paths;      // validos agora
+	u16       pathsHi;    // alocados (os acima de paths esperam refazer)
+} Layer;
+
+static Layer layer[NLAYERS];
+static Tex3DS_SubTexture sub;
+static int   active;
+static u32  *canvas;      // sempre layer[active].px
+
+static void bakeLayer(int li);   // definido junto do pincel, que ele reusa
+
+static u8   mask[MASK_DIM * MASK_DIM];
+static int  brushR = 6;
+static u32  brushRGB;
+static bool eraser, picker;
+static RefImage ref;
+static bool projDirty;
+static int  idleFrames;
+
+static bool selMode;
+static int  selPath = -1;
+static float curX = CANVAS_W / 2, curY = CANVAS_H / 2;
+static Tex3DS_SubTexture loupeSub;
+static C2D_Image loupeImg[NLAYERS];
+static float colH = 0.0f, colS = 0.0f, colV = 0.12f;
+
+static void setActive(int i)
+{
+	active = i;
+	canvas = layer[i].px;
+}
+
+// ---------------------------------------------------------------- pincel
+
+static void buildMask(int r)
+{
+	int   dim   = 2 * r + 1;
+	float inner = r * 0.65f;          // miolo cheio, borda suave nos 35% de fora
+	for (int y = 0; y < dim; y++) {
+		for (int x = 0; x < dim; x++) {
+			float dx = (float)x - r, dy = (float)y - r;
+			float d  = sqrtf(dx * dx + dy * dy);
+			float a;
+			if (d <= inner)   a = 1.0f;
+			else if (d >= r)  a = 0.0f;
+			else              a = 1.0f - (d - inner) / (r - inner);
+			mask[y * MASK_DIM + x] = (u8)(a * 255.0f + 0.5f);
+		}
+	}
+}
+
+static void stamp(int cx, int cy)
+{
+	int r = brushR, dim = 2 * r + 1;
+	int x0 = cx - r, y0 = cy - r;
+
+	int sx = x0 < 0 ? -x0 : 0;
+	int sy = y0 < 0 ? -y0 : 0;
+	int ex = (x0 + dim > CANVAS_W) ? CANVAS_W - x0 : dim;
+	int ey = (y0 + dim > CANVAS_H) ? CANVAS_H - y0 : dim;
+	if (sx >= ex || sy >= ey) return;
+
+	u8 sr = brushRGB >> 16, sg = brushRGB >> 8, sb = brushRGB;
+
+	for (int y = sy; y < ey; y++) {
+		u32       *row  = canvas + (y0 + y) * TEX_W + x0;
+		const u8  *mrow = mask + y * MASK_DIM;
+		for (int x = sx; x < ex; x++) {
+			u32 a = mrow[x];
+			if (!a) continue;
+			u32 ia = 255 - a;
+			u32 d  = row[x];
+			u8  dr = d >> 24, dg = d >> 16, db = d >> 8, da = d;
+			if (eraser) {
+				// alpha reto: so o alpha cai, o RGB fica como esta
+				row[x] = RGBA8(dr, dg, db, da * ia / 255);
+			} else {
+				row[x] = RGBA8((sr * a + dr * ia) / 255,
+				               (sg * a + dg * ia) / 255,
+				               (sb * a + db * ia) / 255,
+				               a + da * ia / 255);
+			}
+		}
+	}
+}
+
+// shortcut: source-over por stamp satura o miolo quando o pincel for
+// translucido. Acumular o traco num buffer a parte quando a opacidade entrar.
+
+static float residual;   // sobra de espacamento, atravessa os segmentos
+
+static void segment(float x0, float y0, float x1, float y1)
+{
+	float dx = x1 - x0, dy = y1 - y0;
+	float len = sqrtf(dx * dx + dy * dy);
+	if (len < 0.0001f) return;
+
+	float sp = brushR * 0.5f;        // = width/4, com width = 2r
+	if (sp < 1.0f) sp = 1.0f;
+
+	float t = residual;
+	while (t <= len) {
+		stamp((int)(x0 + dx * (t / len) + 0.5f),
+		      (int)(y0 + dy * (t / len) + 0.5f));
+		t += sp;
+	}
+	residual = t - len;              // sem isso o traco engrossa a cada amostra
+}
+
+// ---------------------------------------------------------------- desfazer
+//
+// shortcut: snapshot do canvas inteiro por traco, 300 KB cada. O bbox do
+// traco gastaria bem menos, mas crescer um bbox copiando faixas em L e o
+// codigo mais arriscado do app, e um erro ali corrompe o desenho em silencio.
+// Trocar por bbox quando o canvas passar de 320x240.
+
+static u32 *undoBuf[UNDO_MAX];
+static u8   undoLayer[UNDO_MAX];
+static u16  undoPaths[UNDO_MAX];
+static int  undoSlots, undoCount, undoPos;
+
+static void undoAlloc(void)
+{
+	for (undoSlots = 0; undoSlots < UNDO_MAX; undoSlots++) {
+		undoBuf[undoSlots] = (u32 *)malloc(CANVAS_W * CANVAS_H * 4);
+		if (!undoBuf[undoSlots]) break;   // o que couber vira a profundidade
+	}
+}
+
+static void layerSave(int li, u32 *dst)
+{
+	for (int y = 0; y < CANVAS_H; y++)
+		memcpy(dst + y * CANVAS_W, layer[li].px + y * TEX_W, CANVAS_W * 4);
+}
+
+// Troca camada <-> buf. O mesmo buffer serve de ida e de volta: depois de
+// desfazer ele guarda o estado de onde viemos, que e exatamente o refazer.
+static void layerSwap(int li, u32 *buf)
+{
+	u32 tmp[CANVAS_W];
+	for (int y = 0; y < CANVAS_H; y++) {
+		u32 *c = layer[li].px + y * TEX_W, *b = buf + y * CANVAS_W;
+		memcpy(tmp, c,   CANVAS_W * 4);
+		memcpy(c,   b,   CANVAS_W * 4);
+		memcpy(b,   tmp, CANVAS_W * 4);
+	}
+}
+
+// Uma pilha com entradas de tres naturezas: pixels (camada raster), contagem
+// de caminhos (traco novo numa camada vetorial) e copia dos nos (edicao de
+// um caminho). Uma tag e um switch, nao tres arquiteturas.
+enum { UK_PIXELS, UK_PATHS, UK_NODES };
+
+static u8    undoKind[UNDO_MAX];
+static Node *undoNodes[UNDO_MAX];
+static u16   undoNodeN[UNDO_MAX];
+static s16   undoNodeI[UNDO_MAX];
+
+static void undoRelease(int i)
+{
+	free(undoNodes[i]);
+	undoNodes[i] = NULL;
+}
+
+// Abre espaco para uma entrada nova e devolve o indice.
+static int undoSlot(void)
+{
+	if (undoSlots == 0) return -1;
+	while (undoCount > undoPos) undoRelease(--undoCount);   // descarta o refazer
+	if (undoCount == undoSlots) {                           // cheio: cai a mais antiga
+		undoRelease(0);
+		u32  *oldestBuf = undoBuf[0];
+		memmove(&undoBuf[0],   &undoBuf[1],   (undoSlots - 1) * sizeof(u32 *));
+		memmove(&undoLayer[0], &undoLayer[1], (undoSlots - 1) * sizeof(u8));
+		memmove(&undoPaths[0], &undoPaths[1], (undoSlots - 1) * sizeof(u16));
+		memmove(&undoKind[0],  &undoKind[1],  (undoSlots - 1) * sizeof(u8));
+		memmove(&undoNodes[0], &undoNodes[1], (undoSlots - 1) * sizeof(Node *));
+		memmove(&undoNodeN[0], &undoNodeN[1], (undoSlots - 1) * sizeof(u16));
+		memmove(&undoNodeI[0], &undoNodeI[1], (undoSlots - 1) * sizeof(s16));
+		undoBuf[undoSlots - 1] = oldestBuf;
+		undoNodes[undoSlots - 1] = NULL;
+		undoCount--;
+	}
+	undoLayer[undoCount] = active;
+	projDirty = true;
+	return undoCount++;
+}
+
+// Traco novo ou limpeza: pixels na raster, contagem de caminhos na vetorial.
+static void undoPush(void)
+{
+	int i = undoSlot();
+	if (i < 0) return;
+	if (layer[active].kind == LK_VECTOR) {
+		undoKind[i]  = UK_PATHS;
+		undoPaths[i] = layer[active].paths;
+	} else {
+		undoKind[i] = UK_PIXELS;
+		layerSave(active, undoBuf[i]);
+	}
+	undoPos = undoCount;
+}
+
+// Edicao de um caminho: copia os nos antes de mexer. Trinta nos sao ~420
+// bytes - em camada vetorial o desfazer e mais barato que na raster, e exato.
+static void undoPushNodes(int pi)
+{
+	const Path *p = &layer[active].path[pi];
+	Node *cp = (Node *)malloc(sizeof(Node) * p->count);
+	if (!cp) return;
+	memcpy(cp, p->n, sizeof(Node) * p->count);
+
+	int i = undoSlot();
+	if (i < 0) { free(cp); return; }
+	undoKind[i]  = UK_NODES;
+	undoNodes[i] = cp;
+	undoNodeN[i] = p->count;
+	undoNodeI[i] = (s16)pi;
+	undoPos = undoCount;
+}
+
+// Desfazer age na camada que a entrada registrou, nao na camada ativa: a
+// camada ativa e de quem desenha agora, a entrada e de quem desenhou antes.
+// Em todas as naturezas a entrada guarda o OUTRO estado, entao a mesma troca
+// serve de ida e de volta.
+static void undoStep(int at)
+{
+	int li = undoLayer[at];
+	switch (undoKind[at]) {
+	case UK_PATHS: {
+		u16 cur = layer[li].paths;
+		layer[li].paths = undoPaths[at];
+		undoPaths[at] = cur;
+		bakeLayer(li);
+		break;
+	}
+	case UK_NODES: {
+		int pi = undoNodeI[at];
+		if (pi >= 0 && pi < layer[li].paths) {
+			Path *p = &layer[li].path[pi];
+			Node *cn = p->n;  u16 cc = p->count;
+			p->n = undoNodes[at];  p->count = undoNodeN[at];
+			undoNodes[at] = cn;    undoNodeN[at] = cc;
+			bakeLayer(li);
+		}
+		break;
+	}
+	default:
+		layerSwap(li, undoBuf[at]);
+		break;
+	}
+	projDirty = true;
+}
+
+static void undoDo(void)
+{
+	if (undoPos == 0) return;
+	undoStep(--undoPos);
+}
+
+static void undoRedo(void)
+{
+	if (undoPos >= undoCount) return;
+	undoStep(undoPos++);
+}
+
+// ---------------------------------------------------------------- camadas
+
+static void clearLayer(void)
+{
+	for (int y = 0; y < CANVAS_H; y++)
+		memset(canvas + y * TEX_W, 0, CANVAS_W * 4);   // transparente
+}
+
+
+// ------------------------------------------------------------- assar
+//
+// Assar um caminho e achatar as cubicas e rodar o MESMO laco de stamps do
+// pincel raster. O codigo do pincel nao muda; muda so de onde vem os pontos.
+// Em troca, mexe nos globais do pincel e precisa devolve-los como estavam.
+
+static void bakePath(int li, const Path *p)
+{
+	if (p->count < 2) return;
+
+	int   sR = brushR; u32 sC = brushRGB; bool sE = eraser; u32 *sCv = canvas;
+	float sRes = residual;
+
+	brushR = p->width / 2;
+	if (brushR < 1)     brushR = 1;
+	if (brushR > MAX_R) brushR = MAX_R;
+	brushRGB = p->rgba;
+	eraser   = false;
+	canvas   = layer[li].px;
+	buildMask(brushR);
+	residual = 0.0f;
+
+	float ax, ay;
+	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
+	stamp((int)(ax + 0.5f), (int)(ay + 0.5f));
+	for (int s = 0; s + 1 < p->count; s++) {
+		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+		for (int k = 1; k <= st; k++) {
+			float bx, by;
+			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			segment(ax, ay, bx, by);
+			ax = bx; ay = by;
+		}
+	}
+
+	brushR = sR; brushRGB = sC; eraser = sE; canvas = sCv; residual = sRes;
+	buildMask(brushR);
+}
+
+static void bakeLayer(int li)
+{
+	for (int y = 0; y < CANVAS_H; y++)
+		memset(layer[li].px + y * TEX_W, 0, CANVAS_W * 4);
+	for (int i = 0; i < layer[li].paths; i++)
+		bakePath(li, &layer[li].path[i]);
+}
+
+static void pathsClear(int li)
+{
+	for (int i = 0; i < layer[li].pathsHi; i++) pathFree(&layer[li].path[i]);
+	layer[li].paths = layer[li].pathsHi = 0;
+}
+
+
+// -------------------------------------------------------- modo nos
+//
+// O risco nº 2 do projeto: acertar um no de 5 px numa tela resistiva sem
+// hover. A resposta e nao disputar a mira - L/R andam pela sequencia de nos,
+// o D-pad empurra, o Circle Pad refina, a lupa mostra. O toque e so
+// aproximacao grosseira.
+
+enum { GRAB_NONE, GRAB_NODE, GRAB_IN, GRAB_OUT };
+
+static bool nodeMode;
+static int  nodeIdx, grabbed, hover, hoverIdx;
+static u32 *editBase;       // camada assada SEM o caminho editado, 320x240 justo
+static bool editDirty;
+
+// Assar a camada inteira por frame custaria ate ~150 ms numa camada cheia.
+// Entao: base uma vez ao entrar, e por frame so o caminho em edicao.
+static void editBaseBuild(void)
+{
+	Layer *L = &layer[active];
+	for (int y = 0; y < CANVAS_H; y++)
+		memset(L->px + (size_t)y * TEX_W, 0, CANVAS_W * 4);
+	for (int i = 0; i < L->paths; i++)
+		if (i != selPath) bakePath(active, &L->path[i]);
+	for (int y = 0; y < CANVAS_H; y++)
+		memcpy(editBase + (size_t)y * CANVAS_W, L->px + (size_t)y * TEX_W, CANVAS_W * 4);
+	editDirty = true;
+}
+
+static void editLive(void)
+{
+	Layer *L = &layer[active];
+	for (int y = 0; y < CANVAS_H; y++)
+		memcpy(L->px + (size_t)y * TEX_W, editBase + (size_t)y * CANVAS_W, CANVAS_W * 4);
+	if (selPath >= 0 && selPath < L->paths) bakePath(active, &L->path[selPath]);
+	editDirty = false;
+}
+
+// O que esta sob o cursor. As alcas so contam no no corrente: numa tela
+// pequena, mostrar as alcas de todos seria mais estorvo que ajuda.
+static int nodePick(const Path *p, float cx, float cy, int cur, int *outIdx)
+{
+	float best = 36.0f;          // 6 px
+	int   kind = GRAB_NONE, idx = -1;
+
+	for (int i = 0; i < p->count; i++) {
+		float dx = (float)p->n[i].x / SUB - cx, dy = (float)p->n[i].y / SUB - cy;
+		float d  = dx * dx + dy * dy;
+		if (d < best) { best = d; kind = GRAB_NODE; idx = i; }
+	}
+	if (cur >= 0 && cur < p->count) {
+		const Node *n = &p->n[cur];
+		float dx = (float)(n->x + n->ix) / SUB - cx, dy = (float)(n->y + n->iy) / SUB - cy;
+		float d  = dx * dx + dy * dy;
+		if (d < best) { best = d; kind = GRAB_IN; idx = cur; }
+		dx = (float)(n->x + n->ox) / SUB - cx; dy = (float)(n->y + n->oy) / SUB - cy;
+		d  = dx * dx + dy * dy;
+		if (d < best) { best = d; kind = GRAB_OUT; idx = cur; }
+	}
+	*outIdx = idx;
+	return kind;
+}
+
+static void nodeMoveTo(Path *p, int idx, int kind, float x, float y)
+{
+	Node *n = &p->n[idx];
+	s16 nx = (s16)lrintf(x * SUB), ny = (s16)lrintf(y * SUB);
+	if (kind == GRAB_NODE) {
+		n->x = nx; n->y = ny;                 // alcas sao relativas: nao mexem
+	} else if (kind == GRAB_IN) {
+		n->ix = nx - n->x; n->iy = ny - n->y;
+		if (n->smooth) { n->ox = -n->ix; n->oy = -n->iy; }
+	} else if (kind == GRAB_OUT) {
+		n->ox = nx - n->x; n->oy = ny - n->y;
+		if (n->smooth) { n->ix = -n->ox; n->iy = -n->oy; }
+	}
+}
+
+static void nodeCursorTo(const Path *p, int i)
+{
+	curX = (float)p->n[i].x / SUB;
+	curY = (float)p->n[i].y / SUB;
+}
+
+// Desenha caminho, nos, alcas do no corrente e o cursor. Serve para a tela de
+// baixo (1:1) e para a lupa (ampliada), so mudando a transformacao.
+static float clipX0, clipY0, clipX1, clipY1;
+static bool inClip(float x, float y)
+{
+	return x >= clipX0 && x <= clipX1 && y >= clipY0 && y <= clipY1;
+}
+
+static void drawPathOverlay(const Path *p, float ox, float oy,
+                            float minx, float miny, float scx, float scy, bool deep)
+{
+#define WX(v) (ox + ((v) - minx) * scx)
+#define WY(v) (oy + ((v) - miny) * scy)
+	float z = deep ? 0.45f : 0.90f;
+	u32 cy_ = C2D_Color32(0x20, 0xC0, 0xFF, 0xFF);
+	u32 wh  = C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF);
+	u32 hl  = C2D_Color32(0xFF, 0xC0, 0x20, 0xFF);
+
+	float ax = 0, ay = 0; bool first = true;
+	for (int s = 0; s + 1 < p->count; s++) {
+		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+		for (int k = 0; k <= st; k++) {
+			float bx, by;
+			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			if (!first && (inClip(ax, ay) || inClip(bx, by)))
+				C2D_DrawLine(WX(ax), WY(ay), cy_, WX(bx), WY(by), cy_, 1.5f, z);
+			ax = bx; ay = by; first = false;
+		}
+	}
+
+	if (nodeIdx >= 0 && nodeIdx < p->count && inClip((float)p->n[nodeIdx].x / SUB, (float)p->n[nodeIdx].y / SUB)) {
+		const Node *n = &p->n[nodeIdx];
+		float nx = (float)n->x / SUB, ny = (float)n->y / SUB;
+		float ix = (float)(n->x + n->ix) / SUB, iy = (float)(n->y + n->iy) / SUB;
+		float gx = (float)(n->x + n->ox) / SUB, gy = (float)(n->y + n->oy) / SUB;
+		u32 hc = C2D_Color32(0x80, 0x80, 0x80, 0xFF);
+		C2D_DrawLine(WX(nx), WY(ny), hc, WX(ix), WY(iy), hc, 1.0f, z + 0.01f);
+		C2D_DrawLine(WX(nx), WY(ny), hc, WX(gx), WY(gy), hc, 1.0f, z + 0.01f);
+		C2D_DrawCircleSolid(WX(ix), WY(iy), z + 0.02f,
+		                    hover == GRAB_IN ? 4.0f : 3.0f,
+		                    hover == GRAB_IN ? hl : wh);
+		C2D_DrawCircleSolid(WX(gx), WY(gy), z + 0.02f,
+		                    hover == GRAB_OUT ? 4.0f : 3.0f,
+		                    hover == GRAB_OUT ? hl : wh);
+	}
+
+	for (int i = 0; i < p->count; i++) {
+		float nx = (float)p->n[i].x / SUB, ny = (float)p->n[i].y / SUB;
+		if (!inClip(nx, ny)) continue;
+		bool  on = (i == nodeIdx);
+		bool  hv = (hover == GRAB_NODE && i == hoverIdx);
+		float sz = on ? 6.0f : 5.0f;
+		C2D_DrawRectSolid(WX(nx) - sz / 2, WY(ny) - sz / 2, z + 0.03f, sz, sz,
+		                  hv ? hl : (on ? C2D_Color32(0x20, 0x20, 0x20, 0xFF) : wh));
+		if (on)
+			C2D_DrawRectSolid(WX(nx) - 2.0f, WY(ny) - 2.0f, z + 0.04f, 4.0f, 4.0f,
+			                  p->n[i].smooth ? C2D_Color32(0x20, 0xC0, 0xFF, 0xFF)
+			                                 : C2D_Color32(0xFF, 0x80, 0x20, 0xFF));
+	}
+#undef WX
+#undef WY
+}
+static u32 layerHash(int li)
+{
+	u32 h = 2166136261u;
+	for (int y = 0; y < CANVAS_H; y++)
+		for (int x = 0; x < CANVAS_W; x++) {
+			h ^= layer[li].px[y * TEX_W + x];
+			h *= 16777619u;
+		}
+	return h;
+}
+
+// ------------------------------------------------------------- autotestes
+//
+// Rodam na inicializacao. Falham pintando a camada 0 de vermelho e bloqueando
+// o desenho: da para ver na tela, sem console nem debugger.
+
+// A margem da textura que o canvas nao usa ja e memoria de guarda de graca.
+static bool clipSelfTest(void)
+{
+	const u32 GUARD = RGBA8(1, 2, 3, 4);
+	for (int i = 0; i < TEX_W * TEX_H; i++) canvas[i] = GUARD;
+
+	int saveR = brushR;
+	brushR = MAX_R;
+	buildMask(brushR);
+	stamp(0, 0);
+	stamp(CANVAS_W - 1, 0);
+	stamp(0, CANVAS_H - 1);
+	stamp(CANVAS_W - 1, CANVAS_H - 1);
+	stamp(-100, -100);
+	stamp(CANVAS_W + 100, CANVAS_H + 100);
+	stamp(CANVAS_W / 2, -MAX_R);
+	brushR = saveR;
+	buildMask(brushR);
+
+	for (int y = 0; y < TEX_H; y++)
+		for (int x = 0; x < TEX_W; x++)
+			if ((x >= CANVAS_W || y >= CANVAS_H) && canvas[y * TEX_W + x] != GUARD)
+				return false;
+	return true;
+}
+
+static bool undoSelfTest(void)
+{
+	if (undoSlots < 2) return false;
+
+	setActive(0); clearLayer();
+	setActive(1); clearLayer();
+	u32 h0 = layerHash(0), g0 = layerHash(1);
+
+	setActive(1);
+	undoPush();
+	stamp(10, 10);
+	stamp(CANVAS_W - 10, CANVAS_H - 10);
+	u32 g1 = layerHash(1);
+	if (g1 == g0) return false;             // o proprio teste precisa mudar algo
+
+	// desfazer tem que agir na camada 1 mesmo com a 0 ativa
+	setActive(0);
+	undoDo();
+	if (layerHash(1) != g0) return false;
+	if (layerHash(0) != h0) return false;   // e nao pode encostar na 0
+	undoRedo();
+	if (layerHash(1) != g1) return false;
+	undoDo();
+	if (layerHash(1) != g0) return false;
+
+	// um traco novo depois de desfazer tem que descartar o refazer
+	setActive(1);
+	undoPush();
+	stamp(CANVAS_W / 2, CANVAS_H / 2);
+	u32 g2 = layerHash(1);
+	undoRedo(); if (layerHash(1) != g2) return false;   // nao ha refazer
+	undoDo();   if (layerHash(1) != g0) return false;
+
+	undoCount = undoPos = 0;
+	setActive(1); clearLayer();
+	setActive(0); clearLayer();
+	return true;
+}
+
+static bool colorSelfTest(void)
+{
+	return hsv2rgb(  0, 1, 1) == 0xFF0000 &&
+	       hsv2rgb( 60, 1, 1) == 0xFFFF00 &&
+	       hsv2rgb(120, 1, 1) == 0x00FF00 &&
+	       hsv2rgb(240, 1, 1) == 0x0000FF &&
+	       hsv2rgb(  0, 0, 1) == 0xFFFFFF &&
+	       hsv2rgb(  0, 0, 0) == 0x000000;
+}
+
+// A borracha tem que zerar o alpha, nao so pintar de branco: num papel branco
+// os dois parecem iguais, mas so um deixa a camada de baixo aparecer.
+static bool eraserSelfTest(void)
+{
+	int  sr = brushR; u32 sc = brushRGB; bool se = eraser;
+	setActive(0); clearLayer();
+
+	eraser = false; brushRGB = 0x000000; brushR = 8; buildMask(brushR);
+	stamp(50, 50);
+	u32 painted = layer[0].px[50 * TEX_W + 50];
+
+	eraser = true;
+	stamp(50, 50);
+	u32 erased = layer[0].px[50 * TEX_W + 50];
+
+	brushR = sr; brushRGB = sc; eraser = se; buildMask(brushR);
+	clearLayer();
+	return (painted & 0xFF) == 0xFF && (erased & 0xFF) == 0x00;
+}
+
+// ------------------------------------------------------------- exportar
+//
+// Achata as tres camadas sobre o papel branco e grava um PNG em
+// sdmc:/3dsilu/. O nome e o primeiro livre: nunca sobrescreve desenho.
+
+static int  flashFrames;
+static bool flashOk;
+
+
+// ------------------------------------------------- captura vetorial
+
+static float sampX[SAMP_MAX], sampY[SAMP_MAX];
+static int   sampN;
+
+static void sampAdd(float x, float y)
+{
+	if (sampN > 0) {
+		float dx = x - sampX[sampN - 1], dy = y - sampY[sampN - 1];
+		if (dx * dx + dy * dy < 2.25f) return;      // < 1,5 px: o RDP jogaria fora
+	}
+	if (sampN >= SAMP_MAX) {                        // cheio: fica com uma de cada duas
+		for (int i = 0; i * 2 < sampN; i++) { sampX[i] = sampX[i * 2]; sampY[i] = sampY[i * 2]; }
+		sampN /= 2;
+	}
+	sampX[sampN] = x; sampY[sampN] = y; sampN++;
+}
+
+// Fecha o traco numa camada vetorial: ajusta a curva, guarda e reassa a
+// camada inteira - e a reassada que troca o traco cru pela curva ajustada.
+static void vectorCommit(void)
+{
+	Layer *L = &layer[active];
+	if (sampN >= 2 && L->paths < PATHS_MAX) {
+		for (int i = L->paths; i < L->pathsHi; i++) pathFree(&L->path[i]);
+		L->pathsHi = L->paths;                      // o refazer pendente morre aqui
+		Path np;
+		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL, (u8)(brushR * 2), brushRGB)) {
+			L->path[L->paths++] = np;
+			L->pathsHi = L->paths;
+		}
+	}
+	bakeLayer(active);
+	sampN = 0;
+}
+
+// ------------------------------------------------- projeto: conteudo
+
+#define NODE_BYTES 13
+
+static u8 *layersSerialize(size_t *lenOut)
+{
+	size_t len = 0;
+	for (int i = 0; i < NLAYERS; i++) {
+		len += 1;
+		if (layer[i].kind == LK_VECTOR) {
+			len += 2;
+			for (int k = 0; k < layer[i].paths; k++)
+				len += 2 + 1 + 4 + 1 + (size_t)layer[i].path[k].count * NODE_BYTES;
+		} else {
+			len += (size_t)CANVAS_W * CANVAS_H * 4;
+		}
+	}
+
+	u8 *raw = (u8 *)malloc(len);
+	if (!raw) return NULL;
+	u8 *p = raw;
+
+	for (int i = 0; i < NLAYERS; i++) {
+		*p++ = layer[i].kind;
+		if (layer[i].kind == LK_VECTOR) {
+			p_u16(p, layer[i].paths); p += 2;
+			for (int k = 0; k < layer[i].paths; k++) {
+				const Path *pa = &layer[i].path[k];
+				p_u16(p, pa->count); p += 2;
+				*p++ = pa->width;
+				p_u32(p, pa->rgba); p += 4;
+				*p++ = pa->closed ? 1 : 0;
+				for (int j = 0; j < pa->count; j++) {
+					const Node *nd = &pa->n[j];
+					p_u16(p, (u16)nd->x);  p_u16(p + 2,  (u16)nd->y);
+					p_u16(p + 4, (u16)nd->ix); p_u16(p + 6,  (u16)nd->iy);
+					p_u16(p + 8, (u16)nd->ox); p_u16(p + 10, (u16)nd->oy);
+					p[12] = nd->smooth;
+					p += NODE_BYTES;
+				}
+			}
+		} else {
+			for (int y = 0; y < CANVAS_H; y++) {
+				memcpy(p, layer[i].px + (size_t)y * TEX_W, (size_t)CANVAS_W * 4);
+				p += (size_t)CANVAS_W * 4;
+			}
+		}
+	}
+	*lenOut = len;
+	return raw;
+}
+
+// Le o payload com limite a cada passo. Nada e escrito nas camadas antes de
+// o arquivo inteiro passar: arquivo ruim nao destroi o que esta na tela.
+static bool layersDeserialize(const u8 *raw, size_t len)
+{
+	const u8 *p = raw, *end = raw + len;
+
+	u8    kinds[NLAYERS];
+	u16   counts[NLAYERS];
+	Path *lists[NLAYERS];
+	memset(lists, 0, sizeof lists);
+	const u8 *pixAt[NLAYERS];
+
+	for (int i = 0; i < NLAYERS; i++) {
+		if (p >= end) goto fail;
+		kinds[i] = *p++;
+		counts[i] = 0; pixAt[i] = NULL;
+
+		if (kinds[i] == LK_VECTOR) {
+			if (end - p < 2) goto fail;
+			u16 np = g_u16(p); p += 2;
+			if (np > PATHS_MAX) goto fail;
+			if (np) {
+				lists[i] = (Path *)calloc(np, sizeof(Path));
+				if (!lists[i]) goto fail;
+			}
+			for (int k = 0; k < np; k++) {
+				if (end - p < 8) goto fail;
+				u16 nc = g_u16(p); p += 2;
+				u8  wd = *p++;
+				u32 cl = g_u32(p); p += 4;
+				u8  cs = *p++;
+				if (nc < 2 || nc > NODE_MAX) goto fail;
+				if ((size_t)(end - p) < (size_t)nc * NODE_BYTES) goto fail;
+				Node *nd = (Node *)malloc(sizeof(Node) * nc);
+				if (!nd) goto fail;
+				for (int j = 0; j < nc; j++) {
+					nd[j].x  = (s16)g_u16(p);      nd[j].y  = (s16)g_u16(p + 2);
+					nd[j].ix = (s16)g_u16(p + 4);  nd[j].iy = (s16)g_u16(p + 6);
+					nd[j].ox = (s16)g_u16(p + 8);  nd[j].oy = (s16)g_u16(p + 10);
+					nd[j].smooth = p[12];
+					p += NODE_BYTES;
+				}
+				lists[i][k].n = nd; lists[i][k].count = nc;
+				lists[i][k].width = wd ? wd : 1;
+				lists[i][k].rgba = cl; lists[i][k].closed = cs != 0;
+				counts[i]++;
+			}
+		} else {
+			size_t need = (size_t)CANVAS_W * CANVAS_H * 4;
+			if ((size_t)(end - p) < need) goto fail;
+			pixAt[i] = p;
+			p += need;
+		}
+	}
+
+	// daqui para baixo nao pode mais falhar
+	for (int i = 0; i < NLAYERS; i++) {
+		pathsClear(i);
+		layer[i].kind = kinds[i];     // o arquivo manda no tipo da camada
+		if (kinds[i] == LK_VECTOR) {
+			for (int k = 0; k < counts[i]; k++) layer[i].path[k] = lists[i][k];
+			layer[i].paths = layer[i].pathsHi = counts[i];
+			free(lists[i]);
+			bakeLayer(i);
+		} else {
+			for (int y = 0; y < CANVAS_H; y++)
+				memcpy(layer[i].px + (size_t)y * TEX_W,
+				       pixAt[i] + (size_t)y * CANVAS_W * 4, (size_t)CANVAS_W * 4);
+		}
+	}
+	return true;
+
+fail:
+	for (int i = 0; i < NLAYERS; i++) {
+		if (!lists[i]) continue;
+		for (int k = 0; k < counts[i]; k++) pathFree(&lists[i][k]);
+		free(lists[i]);
+	}
+	return false;
+}
+
+static bool projDoSave(void)
+{
+	size_t len;
+	u8 *raw = layersSerialize(&len);
+	if (!raw) return false;
+	mkdir("sdmc:/3dsilu", 0777);
+	bool ok = projWrite("sdmc:/3dsilu/projeto.ilu", raw, len,
+	                    CANVAS_W, CANVAS_H, NLAYERS, active);
+	free(raw);
+	if (ok) projDirty = false;
+	return ok;
+}
+
+static bool exportPNG(void)
+{
+	mkdir("sdmc:/3dsilu", 0777);
+
+	char path[64];
+	int  n;
+	for (n = 0; n < 1000; n++) {
+		snprintf(path, sizeof path, "sdmc:/3dsilu/desenho%03d.png", n);
+		FILE *t = fopen(path, "rb");
+		if (!t) break;
+		fclose(t);
+	}
+	if (n == 1000) return false;
+
+	u8 *flat = (u8 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
+	if (!flat) return false;
+
+	for (int y = 0; y < CANVAS_H; y++) {
+		for (int x = 0; x < CANVAS_W; x++) {
+			u32 r = 255, g = 255, b = 255;            // o papel
+			for (int i = 0; i < NLAYERS; i++) {
+				u32 s  = layer[i].px[y * TEX_W + x];
+				u32 sa = s & 0xFF;
+				if (!sa) continue;
+				u32 ia = 255 - sa;
+				r = (((s >> 24) & 0xFF) * sa + r * ia) / 255;
+				g = (((s >> 16) & 0xFF) * sa + g * ia) / 255;
+				b = (((s >>  8) & 0xFF) * sa + b * ia) / 255;
+			}
+			u8 *d = flat + ((size_t)y * CANVAS_W + x) * 4;
+			d[0] = r; d[1] = g; d[2] = b; d[3] = 255;
+		}
+	}
+
+	bool ok = pngWrite(path, flat, CANVAS_W, CANVAS_H);
+	free(flat);
+	return ok;
+}
+
+// ---------------------------------------------------------------- main
+
+int main(void)
+{
+	gfxInitDefault();
+	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+	C2D_Prepare();
+
+	C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+	C3D_RenderTarget *bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+
+	sub.width  = CANVAS_W;
+	sub.height = CANVAS_H;
+	sub.left   = 0.0f;
+	sub.top    = 1.0f;
+	sub.right  = (float)CANVAS_W / TEX_W;          // 0.625
+	sub.bottom = 1.0f - (float)CANVAS_H / TEX_H;   // 0.0625
+
+	for (int i = 0; i < NLAYERS; i++) {
+		layer[i].px = (u32 *)linearAlloc(TEX_W * TEX_H * 4);
+		memset(layer[i].px, 0, TEX_W * TEX_H * 4);
+		C3D_TexInit(&layer[i].tex, TEX_W, TEX_H, GPU_RGBA8);
+		C3D_TexSetFilter(&layer[i].tex, GPU_NEAREST, GPU_NEAREST);
+		layer[i].img.tex    = &layer[i].tex;
+		layer[i].img.subtex = &sub;
+		loupeImg[i].tex    = &layer[i].tex;
+		loupeImg[i].subtex = &loupeSub;
+		// andaime: sem UI para criar camada, a de cima nasce vetorial
+		layer[i].kind = (i == NLAYERS - 1) ? LK_VECTOR : LK_RASTER;
+	}
+	undoAlloc();
+	editBase = (u32 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
+	refLoad(&ref, "sdmc:/3dsilu/referencia.png");   // sem arquivo, sem referencia
+	setActive(0);
+	brushRGB = hsv2rgb(colH, colS, colV);
+
+	buildMask(brushR);
+	bool healthy = clipSelfTest();
+	memset(layer[0].px, 0, TEX_W * TEX_H * 4);
+	if (healthy) healthy = colorSelfTest();
+	if (healthy) healthy = eraserSelfTest();
+	if (healthy) healthy = vetorSelfTest();
+	if (healthy) healthy = pickSelfTest();
+	if (healthy) healthy = undoSelfTest();
+
+	if (!healthy)
+		for (int y = 0; y < CANVAS_H; y++)
+			for (int x = 0; x < CANVAS_W; x++)
+				layer[0].px[y * TEX_W + x] = RGBA8(255, 0, 0, 255);
+
+	// Retoma o desenho de onde parou. Depois dos autotestes, que rabiscam
+	// as camadas de proposito.
+	if (healthy) {
+		size_t len;
+		int    a = 0;
+		u8 *raw = projRead("sdmc:/3dsilu/projeto.ilu", &len,
+		                   CANVAS_W, CANVAS_H, NLAYERS, &a);
+		if (raw) {
+			if (layersDeserialize(raw, len)) setActive(a);
+			free(raw);
+		}
+	}
+
+	int   pen = 0;        // 0 fora, 1 primeira amostra descartada, 2 desenhando
+	float px = 0, py = 0;
+
+	while (aptMainLoop()) {
+		hidScanInput();
+		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
+
+		if (kDown & KEY_START) { if (projDirty) projDoSave(); break; }
+
+		if (kDown || (kHeld & KEY_TOUCH)) idleFrames = 0; else idleFrames++;
+		if (healthy && projDirty && pen == 0 && idleFrames > 120) {
+			flashOk = projDoSave();   // autosave na pausa, nunca no meio do traco
+			flashFrames = 60;
+		}
+
+		if (picker) {
+			if (kDown & KEY_SELECT) picker = false;
+			if (kHeld & KEY_TOUCH) {
+				touchPosition t;
+				hidTouchRead(&t);
+				bool inside = t.px >= PK_X && t.px < PK_X + PK_W &&
+				              t.py >= PK_Y && t.py < PK_Y + PK_H;
+				if (!inside) {
+					if (kDown & KEY_TOUCH) picker = false;   // tocar fora fecha
+				} else {
+					pickerTouch(t.px, t.py, &colH, &colS, &colV);
+					brushRGB = hsv2rgb(colH, colS, colV);
+					eraser = false;          // escolher cor e querer pintar
+				}
+			}
+		} else if (nodeMode) {
+			Layer *L = &layer[active];
+			Path  *p = (selPath >= 0 && selPath < L->paths) ? &L->path[selPath] : NULL;
+			if (!p) {
+				nodeMode = false; selMode = true;
+			} else {
+				if (kDown & KEY_B) {
+					if (grabbed) grabbed = GRAB_NONE;
+					else { nodeMode = false; selMode = true; nodeIdx = -1; bakeLayer(active); }
+				}
+				// L/R andam pela sequencia de nos: e o que dispensa mirar
+				if ((kDown & KEY_L) && nodeIdx > 0)              { nodeIdx--; nodeCursorTo(p, nodeIdx); grabbed = GRAB_NONE; }
+				if ((kDown & KEY_R) && nodeIdx < p->count - 1)   { nodeIdx++; nodeCursorTo(p, nodeIdx); grabbed = GRAB_NONE; }
+
+				circlePosition cp;
+				hidCircleRead(&cp);
+				if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.015f;
+				if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.015f;
+				if (kDown & KEY_DLEFT)  curX -= 1.0f;
+				if (kDown & KEY_DRIGHT) curX += 1.0f;
+				if (kDown & KEY_DUP)    curY -= 1.0f;
+				if (kDown & KEY_DDOWN)  curY += 1.0f;
+				if (kDown & KEY_TOUCH) {
+					touchPosition t;
+					hidTouchRead(&t);
+					curX = t.px; curY = t.py;
+				}
+				if (curX < 0) curX = 0;
+				if (curY < 0) curY = 0;
+				if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
+				if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
+
+				hover = nodePick(p, curX, curY, nodeIdx, &hoverIdx);
+
+				if (kDown & KEY_A) {
+					if (grabbed) {
+						grabbed = GRAB_NONE;
+					} else if (hover) {
+						undoPushNodes(selPath);   // copia antes de mexer
+						grabbed = hover;
+						nodeIdx = hoverIdx;
+					}
+				}
+				if (grabbed) {
+					nodeMoveTo(p, nodeIdx, grabbed, curX, curY);
+					editDirty = true;
+				}
+			}
+		} else if (selMode) {
+			if (kDown & (KEY_Y | KEY_B)) { selMode = false; selPath = -1; }
+
+			// Circle Pad e o cursor fino; o toque so aproxima grosseiro.
+			// Numa tela resistiva sem hover, mirar com a caneta num caminho
+			// de 2 px seria a pior parte do app.
+			circlePosition cp;
+			hidCircleRead(&cp);
+			if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.025f;
+			if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.025f;
+			if (kDown & KEY_TOUCH) {
+				touchPosition t;
+				hidTouchRead(&t);
+				curX = t.px; curY = t.py;
+			}
+			if (curX < 0) curX = 0;
+			if (curY < 0) curY = 0;
+			if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
+			if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
+
+			// realce segue o cursor: o que esta sob ele e o que esta escolhido
+			selPath = pathPick(layer[active].path, layer[active].paths,
+			                   curX, curY, 4.0f);
+
+			if ((kDown & KEY_A) && selPath >= 0 && editBase) {
+				nodeMode = true; selMode = false;
+				nodeIdx = 0; grabbed = GRAB_NONE; hover = GRAB_NONE;
+				nodeCursorTo(&layer[active].path[selPath], 0);
+				editBaseBuild();
+			}
+		} else {
+			if (kDown & KEY_DUP   && brushR < MAX_R) buildMask(++brushR);
+			if (kDown & KEY_DDOWN && brushR > 1)     buildMask(--brushR);
+			if (healthy && pen == 0) {
+				if (kDown & KEY_SELECT) picker = true;
+				if (kDown & KEY_B) eraser = !eraser;
+				if (kDown & KEY_DLEFT  && active > 0)           setActive(active - 1);
+				if (kDown & KEY_DRIGHT && active < NLAYERS - 1) setActive(active + 1);
+				if (kDown & KEY_L) undoDo();
+				if (kDown & KEY_R) undoRedo();
+				if (kDown & KEY_X) { flashOk = exportPNG(); flashFrames = 90; }
+				if (kDown & KEY_A) { flashOk = projDoSave(); flashFrames = 90; }
+				if ((kDown & KEY_Y) && layer[active].kind == LK_VECTOR) {
+					selMode = true; selPath = -1; nodeIdx = -1;
+					curX = CANVAS_W / 2; curY = CANVAS_H / 2;
+				}
+			}
+
+			if (kUp & KEY_TOUCH) {
+				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
+				pen = 0;                     // no release as coordenadas mentem
+			} else if (healthy && (kHeld & KEY_TOUCH)) {
+				touchPosition t;
+				hidTouchRead(&t);
+				if (pen == 0) {              // primeira amostra: so posiciona
+					px = t.px; py = t.py;
+					pen = 1; residual = 0;
+				} else {
+					float nx = px + (t.px - px) * EMA;
+					float ny = py + (t.py - py) * EMA;
+					if (pen == 1) {
+						px = nx; py = ny; pen = 2;
+						undoPush();          // so aqui: toque de 1 frame nao vira passo
+						stamp((int)px, (int)py);
+						sampN = 0; sampAdd(px, py);
+					} else {
+						segment(px, py, nx, ny);
+						sampAdd(nx, ny);
+						px = nx; py = ny;
+					}
+				}
+			}
+		}
+
+		if (nodeMode && editDirty) editLive();
+
+		// shortcut: sobe as tres camadas todo frame. Uma so bastaria, mas o
+		// transfer custa 183 us e um flag de sujo que erra deixa pixel velho
+		// na tela. Rever se o numero de camadas crescer.
+		for (int i = 0; i < NLAYERS; i++) {
+			GSPGPU_FlushDataCache(layer[i].px, TEX_W * TEX_H * 4);
+			C3D_SyncDisplayTransfer((u32 *)layer[i].px, GX_BUFFER_DIM(TEX_W, TEX_H),
+			                        (u32 *)layer[i].tex.data, GX_BUFFER_DIM(TEX_W, TEX_H),
+			                        TRANSFER_FLAGS);
+		}
+
+		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+		// ---- tela de cima: painel fixo, nenhuma UI sobre o canvas
+		C2D_TargetClear(top, C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		C2D_SceneBegin(top);
+
+		if (eraser) {
+			C2D_DrawCircleSolid(90.0f, 110.0f, 0.1f, (float)brushR + 1.5f,
+			                    C2D_Color32(0x20, 0x20, 0x20, 0xFF));
+			C2D_DrawCircleSolid(90.0f, 110.0f, 0.15f, (float)brushR,
+			                    C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		} else {
+			C2D_DrawCircleSolid(90.0f, 110.0f, 0.1f, (float)brushR, c2d_of(brushRGB));
+		}
+		C2D_DrawRectSolid(60.0f, 170.0f, 0.1f, 62.0f, 22.0f,
+		                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+		C2D_DrawRectSolid(62.0f, 172.0f, 0.15f, 58.0f, 18.0f, c2d_of(brushRGB));
+
+		if (selMode || nodeMode) {
+			// A lupa e a mesma textura das camadas com outras texcoords:
+			// o sub-retangulo ja recorta, nao precisa de scissor.
+			const int rw = 40, rh = 30;
+			int rx = (int)curX - rw / 2, ry = (int)curY - rh / 2;
+			if (rx < 0) rx = 0;
+			if (ry < 0) ry = 0;
+			if (rx > CANVAS_W - rw) rx = CANVAS_W - rw;
+			if (ry > CANVAS_H - rh) ry = CANVAS_H - rh;
+			loupeSub.width  = rw;
+			loupeSub.height = rh;
+			loupeSub.left   = (float)rx / TEX_W;
+			loupeSub.right  = (float)(rx + rw) / TEX_W;
+			loupeSub.top    = 1.0f - (float)ry / TEX_H;
+			loupeSub.bottom = 1.0f - (float)(ry + rh) / TEX_H;
+
+			C2D_DrawRectSolid(108.0f, 23.0f, 0.1f, 169.0f, 129.0f,
+			                  C2D_Color32(0x20, 0x20, 0x20, 0xFF));
+			C2D_DrawRectSolid(110.0f, 25.0f, 0.15f, 165.0f, 125.0f,
+			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+			for (int i = 0; i < NLAYERS; i++)
+				C2D_DrawImageAt(loupeImg[i], 110.0f, 25.0f, 0.2f + i * 0.02f,
+				                NULL, 165.0f / rw, 125.0f / rh);
+			float cx = 110.0f + (curX - rx) * (165.0f / rw);
+			float cy = 25.0f  + (curY - ry) * (125.0f / rh);
+			u32 cc = C2D_Color32(0xFF, 0x30, 0x30, 0xFF);
+			if (selPath >= 0 && selPath < layer[active].paths) {
+				clipX0 = rx; clipY0 = ry;
+				clipX1 = rx + rw; clipY1 = ry + rh;
+				drawPathOverlay(&layer[active].path[selPath], 110.0f, 25.0f,
+				                (float)rx, (float)ry,
+				                165.0f / rw, 125.0f / rh, true);
+			}
+			C2D_DrawLine(cx - 9, cy, cc, cx + 9, cy, cc, 1.0f, 0.4f);
+			C2D_DrawLine(cx, cy - 9, cc, cx, cy + 9, cc, 1.0f, 0.4f);
+		} else if (ref.ok) {
+			C2D_DrawRectSolid(108.0f, 23.0f, 0.1f, 169.0f, 129.0f,
+			                  C2D_Color32(0xC4, 0xC0, 0xB8, 0xFF));
+			C2D_DrawRectSolid(110.0f, 25.0f, 0.15f, 165.0f, 125.0f,
+			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+			refDraw(&ref, 110.0f, 25.0f, 165.0f, 125.0f);
+		}
+
+		for (int i = 0; i < NLAYERS; i++) {
+			float tx = 290.0f, ty = 12.0f + (NLAYERS - 1 - i) * 72.0f;
+			bool  on = (i == active);
+			C2D_DrawRectSolid(tx - 3, ty - 3, 0.1f, 86.0f, 66.0f,
+			                  on ? C2D_Color32(0x20, 0x20, 0x20, 0xFF)
+			                     : C2D_Color32(0xC4, 0xC0, 0xB8, 0xFF));
+			C2D_DrawRectSolid(tx, ty, 0.2f, 80.0f, 60.0f,
+			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+			C2D_DrawImageAt(layer[i].img, tx, ty, 0.3f, NULL, 0.25f, 0.25f);
+		}
+
+		for (int i = 0; i < undoCount; i++)
+			C2D_DrawRectSolid(20.0f + i * 10.0f, 210.0f, 0.1f, 6.0f, 14.0f,
+			                  i < undoPos ? C2D_Color32(0x20, 0x20, 0x20, 0xFF)
+			                              : C2D_Color32(0xC0, 0xC0, 0xC0, 0xFF));
+
+		// aviso de exportacao: verde deu certo, vermelho falhou
+		if (flashFrames > 0) {
+			flashFrames--;
+			C2D_DrawRectSolid(20.0f, 20.0f, 0.1f, 40.0f, 14.0f,
+			                  flashOk ? C2D_Color32(0x30, 0xA0, 0x40, 0xFF)
+			                          : C2D_Color32(0xC0, 0x30, 0x30, 0xFF));
+		}
+
+		// ---- tela de baixo: so o canvas, composto pela GPU
+		C2D_TargetClear(bot, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));   // o papel
+		C2D_SceneBegin(bot);
+		for (int i = 0; i < NLAYERS; i++)
+			C2D_DrawImageAt(layer[i].img, 0.0f, 0.0f, 0.1f + i * 0.1f, NULL, 1.0f, 1.0f);
+		if (selMode || nodeMode) {
+			const Layer *L = &layer[active];
+			clipX0 = clipY0 = 0.0f;
+			clipX1 = CANVAS_W; clipY1 = CANVAS_H;
+			if (selPath >= 0 && selPath < L->paths)
+				drawPathOverlay(&L->path[selPath], 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, false);
+			u32 cc = grabbed ? C2D_Color32(0xFF, 0xC0, 0x20, 0xFF)
+			                 : C2D_Color32(0xFF, 0x30, 0x30, 0xFF);
+			C2D_DrawLine(curX - 7, curY, cc, curX + 7, curY, cc, 1.0f, 0.95f);
+			C2D_DrawLine(curX, curY - 7, cc, curX, curY + 7, cc, 1.0f, 0.95f);
+		}
+		if (picker) pickerDraw(colH, colS, colV);
+
+		C3D_FrameEnd(0);
+	}
+
+	for (int i = 0; i < NLAYERS; i++) {
+		C3D_TexDelete(&layer[i].tex);
+		linearFree(layer[i].px);
+	}
+	C2D_Fini();
+	C3D_Fini();
+	gfxExit();
+	return 0;
+}

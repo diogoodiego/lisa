@@ -1,0 +1,12 @@
+# artefatos de build do devkitPro
+build/
+*.3dsx
+*.elf
+*.smdh
+*.cia
+
+# backup da configuração do Azahar desta máquina: não é do projeto
+qt-config.ini.bak
+
+# exemplo copiado do devkitPro, usado só para validar o fluxo no passo 1
+spike-citro2d/
