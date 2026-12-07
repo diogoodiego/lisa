@@ -59,7 +59,8 @@ static void docReset(void)
 	}
 	setActive(0);
 	selMode = nodeMode = xform = drag = picker = eraser = dropper = stroking = false;
-	selPath = nodeIdx = -1;
+	selPath = nodeIdx = rz = -1;
+	tool = SH_BRUSH;
 	grabbed = hover = 0;
 	vz = 1; vx = vy = 0;
 	projDirty = tlPending = false;

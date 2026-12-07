@@ -554,3 +554,93 @@ static bool xformSelfTest(void)
 	pathTranslate(&p, 3.0f, 0.0f);
 	return p.width == 6;
 }
+
+// ---------------------------------------------------------------- formas
+//
+// Formas sao caminhos comuns: depois de criadas, editam como qualquer traco.
+
+enum { SH_BRUSH, SH_RECT, SH_ELLIPSE, SH_LINE, SH_N };
+
+static void nodeSet(Node *n, float x, float y, float ix, float iy, float ox, float oy, u8 smooth)
+{
+	n->x = clamp16(x * SUB);   n->y = clamp16(y * SUB);
+	n->ix = clamp16(ix * SUB); n->iy = clamp16(iy * SUB);
+	n->ox = clamp16(ox * SUB); n->oy = clamp16(oy * SUB);
+	n->smooth = smooth;
+}
+
+// Forma entre dois cantos. false se faltar memoria.
+static bool shapeBuild(Path *p, int kind, float x0, float y0, float x1, float y1, u8 width, u32 rgba)
+{
+	int count = kind == SH_LINE ? 2 : 4;
+	Node *n = (Node *)malloc(sizeof(Node) * count);
+	if (!n) return false;
+	float l = fminf(x0, x1), r = fmaxf(x0, x1), t = fminf(y0, y1), b = fmaxf(y0, y1);
+	if (kind == SH_LINE) {
+		nodeSet(&n[0], x0, y0, 0, 0, 0, 0, 0);
+		nodeSet(&n[1], x1, y1, 0, 0, 0, 0, 0);
+	} else if (kind == SH_RECT) {
+		nodeSet(&n[0], l, t, 0, 0, 0, 0, 0);
+		nodeSet(&n[1], r, t, 0, 0, 0, 0, 0);
+		nodeSet(&n[2], r, b, 0, 0, 0, 0, 0);
+		nodeSet(&n[3], l, b, 0, 0, 0, 0, 0);
+	} else {
+		// elipse em quatro cubicas; 0.5523 e a constante classica do circulo
+		float cx = (l + r) / 2, cy = (t + b) / 2;
+		float kx = (r - l) / 2 * 0.5523f, ky = (b - t) / 2 * 0.5523f;
+		nodeSet(&n[0], cx, t, -kx, 0, kx, 0, 1);
+		nodeSet(&n[1], r, cy, 0, -ky, 0, ky, 1);
+		nodeSet(&n[2], cx, b, kx, 0, -kx, 0, 1);
+		nodeSet(&n[3], l, cy, 0, ky, 0, -ky, 1);
+	}
+	p->n = n; p->count = count; p->width = width; p->rgba = rgba;
+	p->closed = kind != SH_LINE; p->filled = false;
+	return true;
+}
+
+// Trava a proporcao: quadrado, circulo ou linha em multiplos de 45 graus.
+static void shapeLock(int kind, float x0, float y0, float *x1, float *y1)
+{
+	float dx = *x1 - x0, dy = *y1 - y0;
+	float s = fmaxf(fabsf(dx), fabsf(dy));
+	if (kind == SH_LINE) {
+		if      (fabsf(dx) > 2.414f * fabsf(dy)) *y1 = y0;
+		else if (fabsf(dy) > 2.414f * fabsf(dx)) *x1 = x0;
+		else { *x1 = x0 + (dx < 0 ? -s : s); *y1 = y0 + (dy < 0 ? -s : s); }
+	} else {
+		*x1 = x0 + (dx < 0 ? -s : s);
+		*y1 = y0 + (dy < 0 ? -s : s);
+	}
+}
+
+// Escala os nos em torno da ancora (em px).
+static void pathScaleAbout(Path *p, float ax, float ay, float sx, float sy)
+{
+	for (int i = 0; i < p->count; i++) {
+		Node *n = &p->n[i];
+		n->x = clamp16(ax * SUB + (n->x - ax * SUB) * sx);
+		n->y = clamp16(ay * SUB + (n->y - ay * SUB) * sy);
+		n->ix = clamp16(n->ix * sx); n->iy = clamp16(n->iy * sy);
+		n->ox = clamp16(n->ox * sx); n->oy = clamp16(n->oy * sy);
+	}
+}
+
+static bool shapeSelfTest(void)
+{
+	Path p;
+	float x0, y0, x1, y1, x = 70, y = 40;
+	shapeLock(SH_RECT, 10, 10, &x, &y);
+	if (x != 70 || y != 70) return false;                 // quadrado
+	if (!shapeBuild(&p, SH_ELLIPSE, 10, 20, 90, 60, 4, 0)) return false;
+	pathBBox(&p, &x0, &y0, &x1, &y1);
+	bool ok = x0 == 10 && y0 == 20 && x1 == 90 && y1 == 60;
+	float px, py;                                         // meio do quarto: sobre a elipse
+	bezierPoint(&p.n[0], &p.n[1], 0.5f, &px, &py);
+	float u = (px - 50) / 40, w = (py - 40) / 20;
+	ok = ok && fabsf(u * u + w * w - 1) < 0.02f;
+	pathScaleAbout(&p, 10, 20, 2, 1);
+	pathBBox(&p, &x0, &y0, &x1, &y1);
+	ok = ok && x0 == 10 && x1 == 170;
+	pathFree(&p);
+	return ok;
+}

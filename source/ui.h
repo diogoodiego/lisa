@@ -18,7 +18,8 @@ enum {
 	IC_NONE, IC_UNDO, IC_REDO, IC_SIZE, IC_LAYERS, IC_ERASER, IC_PALETTE, IC_SELECT,
 	IC_MENU, IC_ZOOM, IC_PAN, IC_NODES, IC_TRASH, IC_ROTATE, IC_FILL, IC_PLUS,
 	IC_CURVE, IC_LOOP, IC_GRAB, IC_WIDTH, IC_ORDER, IC_BACK, IC_CHECK,
-	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER
+	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER,
+	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK      // as tres formas ficam juntas
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -84,6 +85,11 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 	case IC_PREVNEXT: tri(x,y+7,x+5,y+3,x+5,y+11,c,z); tri(x+14,y+7,x+9,y+3,x+9,y+11,c,z); break;
 	case IC_DROPPER: ln(x+2,y+12,x+9,y+5,c,z); C2D_DrawCircleSolid(x+10.5f,y+3.5f,z,3.2f,c);
 		C2D_DrawRectSolid(x,y+12,z,2,2,c); break;
+	case IC_RECT: box(x+1,y+3,12,8,c,z); break;
+	case IC_ELLIPSE: ln(x+4,y+2,x+10,y+2,c,z); ln(x+10,y+2,x+13,y+7,c,z); ln(x+13,y+7,x+10,y+12,c,z);
+		ln(x+10,y+12,x+4,y+12,c,z); ln(x+4,y+12,x+1,y+7,c,z); ln(x+1,y+7,x+4,y+2,c,z); break;
+	case IC_LINE: ln(x+2,y+12,x+12,y+2,c,z); C2D_DrawRectSolid(x,y+10,z,3,3,c); C2D_DrawRectSolid(x+11,y,z,3,3,c); break;
+	case IC_LOCK: box(x+2,y+6,10,7,c,z); ln(x+4,y+6,x+4,y+2,c,z); ln(x+4,y+2,x+10,y+2,c,z); ln(x+10,y+2,x+10,y+6,c,z); break;
 	default: break;
 	}
 }

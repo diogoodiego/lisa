@@ -18,6 +18,7 @@ falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roa
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
 - Time-lapse de cada desenho
 - Imagem de referência carregada do cartão
+- Retângulo, elipse e linha por arrasto, com alças para redimensionar
 - Preenchimento de caminhos e exportação SVG (só as camadas vetoriais)
 - Exportar PNG, salvar projeto com autosave e gravação atômica
 
@@ -116,12 +117,19 @@ retângulo na área ampliada, e uma barra com os botões do modo atual.
 | D-pad ↑/↓ | tamanho do pincel |
 | D-pad ←/→ | trocar de camada |
 | L / R | desfazer / refazer |
-| B | borracha (em camada vetorial, apaga o caminho tocado) |
+| B | borracha (em camada vetorial, apaga o caminho tocado); com forma ativa, preenchida ou só contorno |
+| A | ferramenta: pincel, retângulo, elipse, linha |
 | Select | paleta, com opacidade e conta-gotas |
 | Y | modo seleção (só em camada vetorial) |
-| A | salvar projeto |
 | X | conta-gotas: o próximo toque pega a cor |
 | Start | menu: salvar, exportar PNG ou SVG, tipo da camada, voltar ao início |
+
+### Formas
+
+Arraste de um canto ao outro. Segure `R` para travar: quadrado, círculo ou
+linha em 45°. Em camada vetorial a forma fica selecionada, com uma caixa e 8
+alças; puxe uma alça para redimensionar (`R` mantém a proporção). Em camada
+raster ela vira pixels.
 
 ### Modo seleção
 

@@ -64,6 +64,15 @@ static int  brushR = 6;
 static u32  brushRGB;
 static int  opacity = 255;
 static bool dropper;
+static int  tool;                     // SH_BRUSH ou a forma ativa
+static bool shapeFilled, rUsed;
+static float sx0, sy0, sx1, sy1;      // cantos da forma sendo arrastada
+static int  rz = -1;                  // alca sendo puxada, -1 = nenhuma
+static bool rzMoved;
+static Node rzOrig[256];
+static float rzBox[4], rzStart[2];
+// as 8 alcas, em fracao da caixa
+static const float HX[8] = { 0, .5f, 1, 1, 1, .5f, 0, 0 }, HY[8] = { 0, 0, 0, .5f, 1, 1, 1, .5f };
 // Traco translucido: cada pixel compoe UMA vez sobre o estado anterior ao
 // traco, com a maior cobertura vista. Senao as estampas se somam e escurecem.
 static bool stroking;
@@ -874,6 +883,38 @@ static void vectorCommit(void)
 	sampN = 0;
 }
 
+static bool shapeCurrent(Path *p)
+{
+	if (!shapeBuild(p, tool, sx0, sy0, sx1, sy1, (u8)(brushR * 2),
+	                brushRGB | ((u32)(255 - opacity) << 24))) return false;
+	if (shapeFilled && p->closed) p->filled = true;
+	return true;
+}
+
+// Em camada vetorial a forma vira um caminho e fica selecionada, como no
+// Figma. Na raster ela vira pixels.
+static void shapeCommit(void)
+{
+	Path p;
+	if (fabsf(sx1 - sx0) < 3 && fabsf(sy1 - sy0) < 3) return;      // so um toque
+	Layer *L = &layer[active];
+	if (L->kind == LK_VECTOR && L->paths >= PATHS_MAX) return;
+	if (!shapeCurrent(&p)) return;
+	undoPush();
+	if (L->kind == LK_VECTOR) {
+		pathsTrim();
+		L->path[L->paths++] = p;
+		L->pathsHi = L->paths;
+		bakeLayer(active);
+		selMode = true; xform = false; nodeIdx = -1;
+		selPath = L->paths - 1;
+		curX = sx1; curY = sy1;
+	} else {
+		bakePath(active, &p);
+		pathFree(&p);
+	}
+}
+
 // ------------------------------------------------- projeto: conteudo
 
 #define NODE_BYTES 13
@@ -1156,9 +1197,11 @@ static void menuDraw(C2D_TextBuf buf)
 // A legenda muda com o modo.
 static void drawHints(C2D_TextBuf buf, bool menu, bool pick)
 {
-	static const Hint draw_[] = { { "L", IC_UNDO }, { "R", IC_REDO }, { "L+|", IC_ZOOM }, { "O", IC_PAN },
+	static const Hint draw_[] = { { "L", IC_UNDO }, { "R", IC_REDO }, { "L+|", IC_ZOOM }, { "A", IC_RECT },
 		{ "|", IC_SIZE }, { "=", IC_LAYERS }, { "B", IC_ERASER }, { "SEL", IC_PALETTE },
 		{ "X", IC_DROPPER }, { "Y", IC_SELECT }, { "ST", IC_MENU } };
+	static const Hint shape_[] = { { "L", IC_UNDO }, { "R", IC_LOCK }, { "A", IC_ELLIPSE }, { "B", IC_FILL },
+		{ "|", IC_WIDTH }, { "=", IC_LAYERS }, { "SEL", IC_PALETTE }, { "Y", IC_SELECT }, { "ST", IC_MENU } };
 	static const Hint sel_[] = { { "O", IC_SELECT }, { "+", IC_PAN }, { "L R", IC_WIDTH }, { "SEL", IC_PALETTE },
 		{ "X", IC_TRASH }, { "A", IC_NODES }, { "ST", IC_ROTATE }, { "B", IC_BACK } };
 	static const Hint xf_[] = { { "=", IC_ROTATE }, { "|", IC_ZOOM }, { "L R", IC_ORDER },
@@ -1172,6 +1215,7 @@ static void drawHints(C2D_TextBuf buf, bool menu, bool pick)
 	else if (pick)     L_(pick_);
 	else if (nodeMode) L_(node_);
 	else if (selMode)  { if (xform) L_(xf_); else L_(sel_); }
+	else if (tool)     L_(shape_);
 	else               L_(draw_);
 #undef L_
 }
@@ -1222,6 +1266,7 @@ int main(void)
 	if (healthy) healthy = editSelfTest();
 	if (healthy) healthy = xformSelfTest();
 	if (healthy) healthy = fillSelfTest();
+	if (healthy) healthy = shapeSelfTest();
 	if (healthy) healthy = undoSelfTest();
 	projDirty = false;        // os autotestes mexem no desfazer, nao no desenho
 
@@ -1264,7 +1309,12 @@ int main(void)
 			} else if ((kUp & KEY_L) && !zoomUsed) {
 				kDown |= KEY_L;
 			}
-			if (step && pen != 2 && !drag) {
+			if ((tool && !selMode && !nodeMode) || (selMode && !xform)) {
+				if (kDown & KEY_R) rUsed = false;
+				if (kHeld & KEY_R) kDown &= ~KEY_R;
+				else if ((kUp & KEY_R) && !rUsed) kDown |= KEY_R;
+			}
+			if (step && pen != 2 && pen != 4 && !drag) {
 				float cx = vx + CANVAS_W / vz / 2, cy = vy + CANVAS_H / vz / 2;
 				if (selMode || nodeMode) { cx = curX; cy = curY; }
 				vz = step > 0 ? (vz < 8 ? vz * 2 : 8) : (vz > 1 ? vz / 2 : 1);
@@ -1444,11 +1494,54 @@ int main(void)
 			if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
 			if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
 
+			// alcas da caixa: puxar redimensiona a partir do lado oposto
+			if ((kDown & KEY_TOUCH) && selPath >= 0 && selPath < L->paths) {
+				float b[4];
+				pathBBox(&L->path[selPath], &b[0], &b[1], &b[2], &b[3]);
+				float best = 81.0f / (vz * vz);             // 9 px de tela
+				rz = -1; rzMoved = false;
+				for (int i = 0; i < 8; i++) {
+					float dx = tx - (b[0] + (b[2] - b[0]) * HX[i]), dy = ty - (b[1] + (b[3] - b[1]) * HY[i]);
+					if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; rz = i; }
+				}
+				if (rz >= 0) {
+					memcpy(rzBox, b, sizeof b);
+					rzStart[0] = tx; rzStart[1] = ty;
+				}
+			}
+			if (!(kHeld & KEY_TOUCH)) rz = -1;
+			if (rz >= 0 && !(kDown & KEY_TOUCH) && selPath >= 0 && editBase) {
+				Path *p = &L->path[selPath];
+				float mx = tx - rzStart[0], my = ty - rzStart[1];
+				if (!rzMoved && mx * mx + my * my >= 4.0f / (vz * vz)) {
+					undoPushNodes(selPath);
+					memcpy(rzOrig, p->n, sizeof(Node) * p->count);
+					editBaseBuild();
+					rzMoved = drag = true;
+				}
+				if (rzMoved) {
+					float w = rzBox[2] - rzBox[0], h = rzBox[3] - rzBox[1];
+					float ax = rzBox[0] + w * (1 - HX[rz]), ay = rzBox[1] + h * (1 - HY[rz]);
+					float kx = (HX[rz] != .5f && w >= 1) ? (rzBox[0] + w * HX[rz] + mx - ax) / (rzBox[0] + w * HX[rz] - ax) : 1;
+					float ky = (HY[rz] != .5f && h >= 1) ? (rzBox[1] + h * HY[rz] + my - ay) / (rzBox[1] + h * HY[rz] - ay) : 1;
+					if (kHeld & KEY_R) {                        // mantem a proporcao
+						float k = HX[rz] == .5f ? ky : HY[rz] == .5f ? kx : fabsf(kx) > fabsf(ky) ? kx : ky;
+						kx = ky = k;
+						rUsed = true;
+					}
+					if (fabsf(kx * w) < 2 && w >= 1) kx = 2 / w;   // nao colapsa
+					if (fabsf(ky * h) < 2 && h >= 1) ky = 2 / h;
+					memcpy(p->n, rzOrig, sizeof(Node) * p->count);
+					pathScaleAbout(p, ax, ay, kx, ky);
+					editDirty = true;
+				}
+			}
+
 			// so escolhe de novo quando o cursor anda: um caminho girado ou
 			// escalado continua selecionado
-			if (!drag && (curX != ox || curY != oy || (kDown & KEY_TOUCH) || selPath >= L->paths))
+			if (!drag && rz < 0 && (curX != ox || curY != oy || (kDown & KEY_TOUCH) || selPath >= L->paths))
 				selPath = pathPick(L->path, L->paths, curX, curY, 4.0f / vz);
-			if (kDown & KEY_TOUCH) armed = selMode && selPath >= 0;
+			if (kDown & KEY_TOUCH) armed = selMode && selPath >= 0 && rz < 0;
 
 			// arrastar move o caminho; o limiar evita que um toque o desloque
 			if (armed && (kHeld & KEY_TOUCH) && !(kUp & KEY_TOUCH) && selPath >= 0 && editBase) {
@@ -1510,13 +1603,13 @@ int main(void)
 			if (healthy && pen == 0) {
 				if (kDown & KEY_START)  { menuOpen = true; menuSel = 0; }
 				if (kDown & KEY_SELECT) picker = true;
-				if (kDown & KEY_B) eraser = !eraser;
+				if (kDown & KEY_B) { if (tool) shapeFilled = !shapeFilled; else eraser = !eraser; }
 				if (kDown & KEY_DLEFT  && active > 0)           setActive(active - 1);
 				if (kDown & KEY_DRIGHT && active < NLAYERS - 1) setActive(active + 1);
 				if (kDown & KEY_L) undoDo();
 				if (kDown & KEY_R) undoRedo();
 				if (kDown & KEY_X) dropper = !dropper;
-				if (kDown & KEY_A) { flashOk = projDoSave(); flashFrames = 90; }
+				if (kDown & KEY_A) { tool = (tool + 1) % SH_N; eraser = dropper = false; }
 				if ((kDown & KEY_Y) && layer[active].kind == LK_VECTOR) {
 					selMode = true; selPath = -1; nodeIdx = -1;
 					curX = CANVAS_W / 2; curY = CANVAS_H / 2;
@@ -1525,6 +1618,7 @@ int main(void)
 
 			if (kUp & KEY_TOUCH) {
 				stroking = false;
+				if (pen == 4) shapeCommit();
 				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
 				pen = 0;                     // no release as coordenadas mentem
 			} else if (healthy && !menuOpen && pen != 3 && (kHeld & KEY_TOUCH)) {
@@ -1541,6 +1635,15 @@ int main(void)
 						}
 						dropper = false;
 						pen = 3;                 // o resto do toque nao pinta
+					}
+				} else if (tool) {
+					float x = vx + t.px / vz, y = vy + t.py / vz;
+					if (pen == 0) {
+						pen = 1;                         // primeira amostra descartada
+					} else {
+						if (pen == 1) { sx0 = x; sy0 = y; pen = 4; }
+						sx1 = x; sy1 = y;
+						if (kHeld & KEY_R) { shapeLock(tool, sx0, sy0, &sx1, &sy1); rUsed = true; }
 					}
 				} else if (eraser && layer[active].kind == LK_VECTOR) {
 					// borracha em vetor apaga o caminho inteiro sob a caneta;
@@ -1615,7 +1718,8 @@ int main(void)
 				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 370, ty + 11, UI_INK, 0.3f);
 			}
 			float br = brushR > 16 ? 16 : brushR;
-			if (eraser) uiIcon(IC_ERASER, 321, 135, UI_INK, 0.3f);
+			if (tool) uiIcon(IC_RECT + tool - 1, 321, 135, UI_INK, 0.3f);
+			else if (eraser) uiIcon(IC_ERASER, 321, 135, UI_INK, 0.3f);
 			else        C2D_DrawCircleSolid(328, 142, 0.3f, br, (c2d_of(brushRGB) & 0x00FFFFFF) | ((u32)opacity << 24));
 			if (dropper) box(351, 130, 34, 24, UI_ACCENT, 0.35f);
 			C2D_DrawRectSolid(356, 134, 0.3f, 24, 16, c2d_of(brushRGB));
@@ -1626,6 +1730,22 @@ int main(void)
 				C2D_DrawRectSolid(4 + i * 7, 209, 0.5f, 5, 4, i < undoPos ? UI_INK : UI_LINE);
 			if (flashFrames > 0)
 				C2D_DrawRectSolid(264, 4, 0.5f, 20, 8, flashOk ? UI_OK : UI_BAD);
+			// largura x altura enquanto cria ou redimensiona
+			{
+				float b[4];
+				bool  show = pen == 4;
+				if (show) { b[0] = sx0; b[1] = sy0; b[2] = sx1; b[3] = sy1; }
+				else if (rz >= 0 && selMode && selPath >= 0 && selPath < layer[active].paths) {
+					pathBBox(&layer[active].path[selPath], &b[0], &b[1], &b[2], &b[3]);
+					show = true;
+				}
+				if (show) {
+					char s[24];
+					snprintf(s, sizeof s, "%d x %d", (int)lrintf(fabsf(b[2] - b[0])), (int)lrintf(fabsf(b[3] - b[1])));
+					C2D_DrawRectSolid(4, 4, 0.55f, 74, 18, UI_INK);
+					text(textBuf, s, 10, 5, 0.58f, UI_PAPER);
+				}
+			}
 			drawHints(textBuf, menuOpen, picker);
 		}
 		if (flashFrames > 0) flashFrames--;
@@ -1653,12 +1773,31 @@ int main(void)
 				else
 					C2D_DrawImageAt(layer[i].img, -vx * vz, -vy * vz, z, NULL, vz, vz);
 			}
+			if (pen == 4) {
+				Path p;
+				if (shapeCurrent(&p)) {
+					drawPathVector(&p, 0, 0, vx, vy, CANVAS_W / vz, CANVAS_H / vz, vz, 0.8f);
+					pathFree(&p);
+				}
+			}
 			if (selMode || nodeMode) {
 				const Layer *L = &layer[active];
 				clipX0 = vx; clipY0 = vy;
 				clipX1 = vx + CANVAS_W / vz; clipY1 = vy + CANVAS_H / vz;
-				if (selPath >= 0 && selPath < L->paths)
+				if (nodeMode && selPath >= 0 && selPath < L->paths)
 					drawPathOverlay(&L->path[selPath], 0.0f, 0.0f, vx, vy, vz, vz, false);
+				else if (selMode && selPath >= 0 && selPath < L->paths) {
+					float b[4];
+					pathBBox(&L->path[selPath], &b[0], &b[1], &b[2], &b[3]);
+					float x0 = (b[0] - vx) * vz, y0 = (b[1] - vy) * vz;
+					float w = (b[2] - b[0]) * vz, h = (b[3] - b[1]) * vz;
+					box(x0, y0, w, h, UI_ACCENT, 0.9f);
+					for (int i = 0; i < 8; i++) {
+						float hx = x0 + w * HX[i], hy = y0 + h * HY[i];
+						C2D_DrawRectSolid(hx - 4, hy - 4, 0.91f, 8, 8, UI_ACCENT);
+						C2D_DrawRectSolid(hx - 2.5f, hy - 2.5f, 0.92f, 5, 5, UI_WHITE);
+					}
+				}
 				float sx = (curX - vx) * vz, sy = (curY - vy) * vz;
 				u32 cc = grabbed ? UI_ACCENT : UI_BAD;
 				C2D_DrawLine(sx - 7, sy, cc, sx + 7, sy, cc, 1.0f, 0.95f);

@@ -960,3 +960,10 @@ Um traço translúcido compõe cada pixel uma vez só (`strokeBase` + cobertura
 máxima). Nos caminhos, o byte alto de `rgba` guarda a transparência: 0 é
 opaco, então arquivos antigos abrem iguais. Ampliada, uma camada vetorial com
 transparência é mostrada pelo bitmap, para as junções não se somarem.
+
+## Formas
+
+São caminhos comuns (retângulo: 4 nós; elipse: 4 cúbicas), então editam como
+qualquer traço, inclusive no modo nós. A seleção mostra a caixa com 8 alças no
+lugar dos nós. `R` vira modificador com forma ativa ou na seleção: a ação dele
+só dispara ao soltar.
