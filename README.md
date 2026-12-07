@@ -5,7 +5,9 @@ com a tela de baixo inteira dedicada ao desenho e toda a interface na tela de
 cima.
 
 **Em construção.** O MVP raster e o vetorial estão funcionando no emulador;
-falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roadmap).
+falta testar no console. O que falta do MVP está no [roadmap do MVP](MVP.md#roadmap);
+as funcionalidades para chegar perto do Procreate e do Fresco estão no
+[ROADMAP.md](ROADMAP.md).
 
 ## O que já funciona
 

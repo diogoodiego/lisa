@@ -933,6 +933,10 @@ seu gatilho (Schneider quando um traço passar de ~30 nós; bbox no desfazer
 quando o canvas passar de 320×240; base raster congelada quando a camada
 passar de ~500 ms para assar).
 
+Vários desses cortes (pen tool, modos de mesclagem, mais de 3 camadas,
+pincéis personalizados, animação, canvas maior) voltam no
+[ROADMAP.md](ROADMAP.md), com o que mudou para cada um entrar.
+
 Distribuição, que é o que fecha o projeto como portfólio:
 
 - `3dsx` pelo Homebrew Launcher — não vale empacotar `.cia`.
