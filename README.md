@@ -62,10 +62,18 @@ esquerda.
 
 | Botão | Ação |
 |---|---|
-| Touch | aproxima o cursor e seleciona o caminho sob ele |
+| Touch | seleciona; arrastar move o caminho |
 | Circle Pad | cursor fino |
+| D-pad | empurra 1 px |
+| L / R | espessura |
+| Select | paleta: a cor escolhida vai para o caminho |
+| X | apaga |
 | A | entra no modo nós |
+| Start | liga/desliga transformação (retângulo laranja) |
 | B / Y | volta a desenhar |
+
+Com a transformação ligada: D-pad ←/→ gira 5°, ↑/↓ escala 10%, L/R manda
+para trás/para a frente.
 
 ### Modo nós
 

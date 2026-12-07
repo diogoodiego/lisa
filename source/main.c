@@ -68,6 +68,8 @@ static int  idleFrames;
 
 static bool selMode;
 static int  selPath = -1;
+static bool xform, drag, armed, picked;
+static float dragX, dragY;
 static float curX = CANVAS_W / 2, curY = CANVAS_H / 2;
 static Tex3DS_SubTexture loupeSub;
 static C2D_Image loupeImg[NLAYERS];
@@ -198,13 +200,15 @@ static void layerSwap(int li, u32 *buf)
 // Uma pilha com entradas de tres naturezas: pixels (camada raster), contagem
 // de caminhos (traco novo numa camada vetorial) e copia dos nos (edicao de
 // um caminho). Uma tag e um switch, nao tres arquiteturas.
-enum { UK_PIXELS, UK_PATHS, UK_NODES };
+enum { UK_PIXELS, UK_PATHS, UK_NODES, UK_DEL, UK_SWAP };
 
 static u8    undoKind[UNDO_MAX];
 static Node *undoNodes[UNDO_MAX];
 static u16   undoNodeN[UNDO_MAX];
 static s16   undoNodeI[UNDO_MAX];
 static u8    undoClosed[UNDO_MAX];
+static u8    undoWidth[UNDO_MAX];
+static u32   undoRgba[UNDO_MAX];
 
 static void undoRelease(int i)
 {
@@ -228,6 +232,8 @@ static int undoSlot(void)
 		memmove(&undoNodeN[0], &undoNodeN[1], (undoSlots - 1) * sizeof(u16));
 		memmove(&undoNodeI[0], &undoNodeI[1], (undoSlots - 1) * sizeof(s16));
 		memmove(&undoClosed[0], &undoClosed[1], (undoSlots - 1) * sizeof(u8));
+		memmove(&undoWidth[0], &undoWidth[1], (undoSlots - 1) * sizeof(u8));
+		memmove(&undoRgba[0],  &undoRgba[1],  (undoSlots - 1) * sizeof(u32));
 		undoBuf[undoSlots - 1] = oldestBuf;
 		undoNodes[undoSlots - 1] = NULL;
 		undoCount--;
@@ -268,7 +274,72 @@ static void undoPushNodes(int pi)
 	undoNodeN[i] = p->count;
 	undoNodeI[i] = (s16)pi;
 	undoClosed[i] = p->closed;
+	undoWidth[i] = p->width;
+	undoRgba[i]  = p->rgba;
 	undoPos = undoCount;
+}
+
+// Apagar e reordenar mexem na lista, nao nos nos. Os caminhos acima de
+// `paths` so servem ao refazer, que ja foi descartado: saem do caminho.
+static void pathsTrim(void)
+{
+	Layer *L = &layer[active];
+	for (int i = L->paths; i < L->pathsHi; i++) pathFree(&L->path[i]);
+	L->pathsHi = L->paths;
+}
+
+// Tira o caminho da lista para dentro da entrada, ou poe de volta. Quem tem
+// os nos na mao diz o sentido, entao serve de desfazer e de refazer.
+static void undoDelStep(int at)
+{
+	Layer *L = &layer[undoLayer[at]];
+	int pi = undoNodeI[at];
+	if (undoNodes[at]) {
+		if (pi > L->paths || L->paths >= PATHS_MAX) return;
+		if (L->pathsHi > L->paths) pathFree(&L->path[L->paths]);
+		memmove(&L->path[pi + 1], &L->path[pi], (L->paths - pi) * sizeof(Path));
+		L->path[pi] = (Path){ undoNodes[at], undoNodeN[at], undoWidth[at], undoRgba[at], undoClosed[at] };
+		undoNodes[at] = NULL;
+		L->pathsHi = ++L->paths;
+	} else {
+		if (pi >= L->paths) return;
+		Path *p = &L->path[pi];
+		undoNodes[at] = p->n;      undoNodeN[at] = p->count;
+		undoWidth[at] = p->width;  undoRgba[at]  = p->rgba;
+		undoClosed[at] = p->closed;
+		memmove(&L->path[pi], &L->path[pi + 1], (L->paths - pi - 1) * sizeof(Path));
+		L->pathsHi = --L->paths;
+	}
+}
+
+static void pathSwap(int li, int i)
+{
+	Path t = layer[li].path[i];
+	layer[li].path[i] = layer[li].path[i + 1];
+	layer[li].path[i + 1] = t;
+}
+
+static void pathDeleteUndoable(int pi)
+{
+	int i = undoSlot();
+	if (i < 0) return;
+	pathsTrim();
+	undoKind[i] = UK_DEL; undoNodeI[i] = (s16)pi;
+	undoPos = undoCount;
+	undoDelStep(i);
+	bakeLayer(active);
+}
+
+// troca o caminho i com o i+1 (o de cima)
+static void pathSwapUndoable(int i)
+{
+	int k = undoSlot();
+	if (k < 0) return;
+	pathsTrim();
+	undoKind[k] = UK_SWAP; undoNodeI[k] = (s16)i;
+	undoPos = undoCount;
+	pathSwap(active, i);
+	bakeLayer(active);
 }
 
 // Desfazer age na camada que a entrada registrou, nao na camada ativa: a
@@ -286,6 +357,14 @@ static void undoStep(int at)
 		bakeLayer(li);
 		break;
 	}
+	case UK_DEL:
+		undoDelStep(at);
+		bakeLayer(li);
+		break;
+	case UK_SWAP:
+		pathSwap(li, undoNodeI[at]);
+		bakeLayer(li);
+		break;
 	case UK_NODES: {
 		int pi = undoNodeI[at];
 		if (pi >= 0 && pi < layer[li].paths) {
@@ -294,6 +373,8 @@ static void undoStep(int at)
 			p->n = undoNodes[at];  p->count = undoNodeN[at];
 			undoNodes[at] = cn;    undoNodeN[at] = cc;
 			bool cl = p->closed; p->closed = undoClosed[at]; undoClosed[at] = cl;
+			u8  w = p->width; p->width = undoWidth[at]; undoWidth[at] = w;
+			u32 c = p->rgba;  p->rgba  = undoRgba[at];  undoRgba[at]  = c;
 			bakeLayer(li);
 		}
 		break;
@@ -916,6 +997,7 @@ int main(void)
 	if (healthy) healthy = vetorSelfTest();
 	if (healthy) healthy = pickSelfTest();
 	if (healthy) healthy = editSelfTest();
+	if (healthy) healthy = xformSelfTest();
 	if (healthy) healthy = undoSelfTest();
 
 	if (!healthy)
@@ -943,7 +1025,7 @@ int main(void)
 		hidScanInput();
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
-		if ((kDown & KEY_START) && !nodeMode) { if (projDirty) projDoSave(); break; }
+		if ((kDown & KEY_START) && !nodeMode && !selMode) { if (projDirty) projDoSave(); break; }
 
 		if (kDown || (kHeld & KEY_TOUCH)) idleFrames = 0; else idleFrames++;
 		if (healthy && projDirty && pen == 0 && idleFrames > 120) {
@@ -964,7 +1046,15 @@ int main(void)
 					pickerTouch(t.px, t.py, &colH, &colS, &colV);
 					brushRGB = hsv2rgb(colH, colS, colV);
 					eraser = false;          // escolher cor e querer pintar
+					picked = true;
 				}
+			}
+			// aberta a partir da selecao: ao fechar, pinta o caminho
+			if (!picker && picked && selMode && selPath >= 0 && selPath < layer[active].paths) {
+				undoPushNodes(selPath);
+				layer[active].path[selPath].rgba = brushRGB;
+				bakeLayer(active);
+				picked = false;
 			}
 		} else if (nodeMode) {
 			Layer *L = &layer[active];
@@ -1044,34 +1134,76 @@ int main(void)
 				}
 			}
 		} else if (selMode) {
-			if (kDown & (KEY_Y | KEY_B)) { selMode = false; selPath = -1; }
+			// Y/B sai. Start liga a transformacao (D-pad gira/escala, L/R
+			// reordena); sem ela o D-pad empurra e L/R mudam a espessura.
+			Layer *L = &layer[active];
+			if (!drag && (kDown & (KEY_Y | KEY_B))) { selMode = false; selPath = -1; xform = false; }
+			if (kDown & KEY_START) xform = !xform;
 
-			// Circle Pad e o cursor fino; o toque so aproxima grosseiro.
-			// Numa tela resistiva sem hover, mirar com a caneta num caminho
-			// de 2 px seria a pior parte do app.
+			float ox = curX, oy = curY;
 			circlePosition cp;
 			hidCircleRead(&cp);
 			if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.025f;
 			if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.025f;
-			if (kDown & KEY_TOUCH) {
-				touchPosition t;
-				hidTouchRead(&t);
-				curX = t.px; curY = t.py;
-			}
+			touchPosition t = { 0, 0 };
+			if (kHeld & KEY_TOUCH) hidTouchRead(&t);
+			if (kDown & KEY_TOUCH) { curX = t.px; curY = t.py; dragX = t.px; dragY = t.py; }
 			if (curX < 0) curX = 0;
 			if (curY < 0) curY = 0;
 			if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
 			if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
 
-			// realce segue o cursor: o que esta sob ele e o que esta escolhido
-			selPath = pathPick(layer[active].path, layer[active].paths,
-			                   curX, curY, 4.0f);
+			// so escolhe de novo quando o cursor anda: um caminho girado ou
+			// escalado continua selecionado
+			if (!drag && (curX != ox || curY != oy || (kDown & KEY_TOUCH) || selPath >= L->paths))
+				selPath = pathPick(L->path, L->paths, curX, curY, 4.0f);
+			if (kDown & KEY_TOUCH) armed = selMode && selPath >= 0;
 
-			if ((kDown & KEY_A) && selPath >= 0 && editBase) {
-				nodeMode = true; selMode = false;
-				nodeIdx = 0; grabbed = GRAB_NONE; hover = GRAB_NONE;
-				nodeCursorTo(&layer[active].path[selPath], 0);
-				editBaseBuild();
+			// arrastar move o caminho; o limiar evita que um toque o desloque
+			if (armed && (kHeld & KEY_TOUCH) && !(kUp & KEY_TOUCH) && selPath >= 0 && editBase) {
+				float dx = t.px - dragX, dy = t.py - dragY;
+				if (!drag && dx * dx + dy * dy >= 9.0f) {
+					undoPushNodes(selPath);
+					editBaseBuild();
+					drag = true;
+				}
+				if (drag && (dx || dy)) {
+					pathTranslate(&L->path[selPath], dx, dy);
+					curX = t.px; curY = t.py; dragX = t.px; dragY = t.py;
+					editDirty = true;
+				}
+			}
+			if (drag && !(kHeld & KEY_TOUCH)) { drag = false; editDirty = false; bakeLayer(active); }
+
+			if (selMode && !drag && selPath >= 0 && selPath < L->paths) {
+				Path *p = &L->path[selPath];
+				int h = ((kDown & KEY_DRIGHT) ? 1 : 0) - ((kDown & KEY_DLEFT) ? 1 : 0);
+				int v = ((kDown & KEY_DDOWN)  ? 1 : 0) - ((kDown & KEY_DUP)   ? 1 : 0);
+				int s = ((kDown & KEY_R) ? 1 : 0) - ((kDown & KEY_L) ? 1 : 0);
+				if (h || v) {
+					undoPushNodes(selPath);
+					if (xform) pathTransform(p, h * 0.0872665f, v < 0 ? 1.1f : v > 0 ? 1.0f / 1.1f : 1.0f);
+					else     { pathTranslate(p, h, v); curX += h; curY += v; }
+					bakeLayer(active);
+				}
+				if (s && !xform) {
+					int w = p->width + s * 2;
+					if (w >= 2 && w <= MAX_R * 2) { undoPushNodes(selPath); p->width = w; bakeLayer(active); }
+				} else if (s > 0 && selPath + 1 < L->paths) {
+					pathSwapUndoable(selPath); selPath++;
+				} else if (s < 0 && selPath > 0) {
+					pathSwapUndoable(selPath - 1); selPath--;
+				}
+				if (kDown & KEY_SELECT) { picker = true; picked = false; }
+				if (kDown & KEY_X) {
+					pathDeleteUndoable(selPath);
+					selPath = -1;
+				} else if ((kDown & KEY_A) && editBase) {
+					nodeMode = true; selMode = false; xform = false;
+					nodeIdx = 0; grabbed = GRAB_NONE; hover = GRAB_NONE;
+					nodeCursorTo(&L->path[selPath], 0);
+					editBaseBuild();
+				}
 			}
 		} else {
 			if (kDown & KEY_DUP   && brushR < MAX_R) buildMask(++brushR);
@@ -1117,7 +1249,7 @@ int main(void)
 			}
 		}
 
-		if (nodeMode && editDirty) editLive();
+		if ((nodeMode || drag) && editDirty) editLive();
 
 		// shortcut: sobe as tres camadas todo frame. Uma so bastaria, mas o
 		// transfer custa 183 us e um flag de sujo que erra deixa pixel velho
@@ -1205,6 +1337,8 @@ int main(void)
 			C2D_DrawRectSolid(20.0f + i * 10.0f, 210.0f, 0.1f, 6.0f, 14.0f,
 			                  i < undoPos ? C2D_Color32(0x20, 0x20, 0x20, 0xFF)
 			                              : C2D_Color32(0xC0, 0xC0, 0xC0, 0xFF));
+
+		if (xform) C2D_DrawRectSolid(20.0f, 40.0f, 0.1f, 40.0f, 14.0f, C2D_Color32(0xE0, 0x90, 0x20, 0xFF));
 
 		// aviso de exportacao: verde deu certo, vermelho falhou
 		if (flashFrames > 0) {

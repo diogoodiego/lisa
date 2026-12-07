@@ -426,3 +426,52 @@ static bool editSelfTest(void)
 	pathFree(&p);
 	return ok;
 }
+
+// ---------------------------------------------------------- transformar
+
+static s16 clamp16(float v)
+{
+	return v > 32767 ? 32767 : v < -32768 ? -32768 : (s16)lrintf(v);
+}
+
+static void pathTranslate(Path *p, float dx, float dy)
+{
+	for (int i = 0; i < p->count; i++) {
+		p->n[i].x = clamp16(p->n[i].x + dx * SUB);
+		p->n[i].y = clamp16(p->n[i].y + dy * SUB);
+	}
+}
+
+// Escala e gira em torno do centro da caixa. A espessura nao escala.
+// shortcut: o arredondamento em 1/8 px acumula a cada passo; se incomodar,
+// guardar os nos originais e aplicar o angulo e a escala somados.
+static void pathTransform(Path *p, float ang, float sc)
+{
+	float x0, y0, x1, y1;
+	pathBBox(p, &x0, &y0, &x1, &y1);
+	float cx = (x0 + x1) * 0.5f * SUB, cy = (y0 + y1) * 0.5f * SUB;
+	float c = cosf(ang) * sc, s = sinf(ang) * sc;
+	for (int i = 0; i < p->count; i++) {
+		Node *n = &p->n[i];
+		float x = n->x - cx, y = n->y - cy, ix = n->ix, iy = n->iy, ox = n->ox, oy = n->oy;
+		n->x  = clamp16(cx + c * x - s * y);  n->y  = clamp16(cy + s * x + c * y);
+		n->ix = clamp16(c * ix - s * iy);     n->iy = clamp16(s * ix + c * iy);
+		n->ox = clamp16(c * ox - s * oy);     n->oy = clamp16(s * ox + c * oy);
+	}
+}
+
+static bool xformSelfTest(void)
+{
+	Node n[2] = { { 10 * SUB, 10 * SUB, 0, 0, 80, 0, 0 }, { 50 * SUB, 30 * SUB, -80, 0, 0, 0, 0 } };
+	Node a[2];
+	memcpy(a, n, sizeof n);
+	Path p = { n, 2, 6, 0, false };
+	for (int k = 0; k < 4; k++) pathTransform(&p, 1.5707963f, 1.0f);
+	for (int i = 0; i < 2; i++)
+		if (abs(n[i].x - a[i].x) > 2 || abs(n[i].y - a[i].y) > 2 || abs(n[i].ox - a[i].ox) > 2)
+			return false;
+	pathTransform(&p, 0.0f, 2.0f);
+	if (abs((n[1].x - n[0].x) - 2 * (a[1].x - a[0].x)) > 2) return false;
+	pathTranslate(&p, 3.0f, 0.0f);
+	return p.width == 6;
+}

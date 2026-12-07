@@ -453,7 +453,7 @@ melhor descobrir com 12 passos feitos do que com 16.
 
 ## Ordem de construção
 
-**Feito: 1 a 8 e 10 a 13.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
+**Feito: 1 a 8 e 10 a 14.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
 descartáveis.
 
 1. hello world citro2d no Azahar (valida devkitPro + fluxo)
@@ -881,22 +881,15 @@ fecha. Sem menu: no modo nós o `Start` não sai do app. Parado sobre um nó,
 `Select` insere no meio do segmento seguinte, senão o nó novo nascia colado.
 O desfazer guarda também aberto/fechado.
 
-### Passo 14 — transformar e atributos
+### Passo 14 — transformar e atributos (feito)
 
-- **Mover o caminho inteiro**: arrastar com o toque sobre o selecionado.
-- **Escalar e rotacionar**: é o problema de interação do passo. Sem pinça, as
-  opções são `L`/`R` para escala e Circle Pad para ângulo, ou alças numa caixa
-  de seleção. Decidir **depois** do passo 9 — é exatamente o tipo de gesto que
-  o console reprova ou aprova.
-- **Apagar caminho** (`X` em modo seleção), **reordenar** frente/trás.
-- **Cor** (`Select` abre a paleta) e **espessura** (`L`/`R`) do selecionado.
-- Escalar **não** escala a espessura: é largura de traço em px de canvas, que
-  é o que se quer em line art. Decisão já no escopo.
-- **Desfazer**: transformar cabe em `UK_NODES`. Apagar e reordenar mexem na
-  *lista*, não nos nós — precisam de uma natureza nova, ou de um snapshot da
-  lista de caminhos.
-- **Risco**: aqui o espaço de botões estoura. É provavelmente neste passo que
-  o menu do `Start` tem que nascer.
+Tudo no modo seleção. Sem menu do `Start`: ele alterna um submodo em que o
+D-pad gira e escala e `L`/`R` reordenam. A seleção só muda quando o cursor
+anda, senão um caminho girado se soltava. Arrastar tem limiar de 3 px.
+Desfazer ganhou `UK_DEL` e `UK_SWAP`, e `UK_NODES` guarda cor e espessura.
+
+> shortcut: girar muitas vezes acumula arredondamento em 1/8 px; se
+> incomodar, guardar os nós originais e aplicar o total.
 
 ### Passo 15 — preenchimento
 
