@@ -109,13 +109,13 @@ static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y)
 		// '|' no fim = D-pad cima/baixo, '=' = esquerda/direita (a fonte nao tem setas)
 		char   label[8];
 		size_t l = strlen(h[i].key);
-		dir[i] = (h[i].key[l - 1] == '|' || h[i].key[l - 1] == '=') ? h[i].key[l - 1] : 0;
+		dir[i] = strchr("|=<>", h[i].key[l - 1]) ? h[i].key[l - 1] : 0;
 		snprintf(label, sizeof label, "%.*s", (int)(dir[i] ? l - 1 : l), h[i].key);
 		C2D_TextParse(&t[i], buf, label);
 		float th = 0;
 		w[i] = 0;
 		C2D_TextGetDimensions(&t[i], 0.4f, 0.4f, &w[i], &th);
-		aw[i] = dir[i] ? 12 : 0;
+		aw[i] = !dir[i] ? 0 : (dir[i] == '<' || dir[i] == '>') ? 7 : 12;
 		kw[i] = w[i] + aw[i] + 4 < 13 ? 13 : w[i] + aw[i] + 4;
 		total += kw[i] + 15;
 	}
@@ -130,6 +130,10 @@ static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y)
 		} else if (dir[i] == '=') {
 			tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, UI_INK, 0.7f);
 			tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, UI_INK, 0.7f);
+		} else if (dir[i] == '<') {
+			tri(ax - 5, ay, ax, ay - 4, ax, ay + 4, UI_INK, 0.7f);
+		} else if (dir[i] == '>') {
+			tri(ax, ay, ax - 5, ay - 4, ax - 5, ay + 4, UI_INK, 0.7f);
 		}
 		uiIcon(h[i].icon, sx + kw[i] + 1, y + 5, UI_PAPER, 0.7f);
 		x += kw[i] + 15 + gap;

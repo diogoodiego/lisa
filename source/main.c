@@ -1253,16 +1253,16 @@ static void menuDraw(C2D_TextBuf buf)
 // A legenda muda com o modo.
 static void drawHints(C2D_TextBuf buf, bool menu, bool pick)
 {
-	static const Hint draw_[] = { { "L", IC_UNDO }, { "R", IC_REDO }, { "L+|", IC_ZOOM }, { "A", IC_RECT },
+	static const Hint draw_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "L+|", IC_ZOOM }, { "A", IC_RECT },
 		{ "|", IC_SIZE }, { "=", IC_LAYERS }, { "B", IC_ERASER }, { "SEL", IC_PALETTE },
 		{ "X", IC_DROPPER }, { "Y", IC_SELECT }, { "ST", IC_MENU } };
-	static const Hint shape_[] = { { "L", IC_UNDO }, { "R", IC_LOCK }, { "A", IC_ELLIPSE }, { "B", IC_FILL },
+	static const Hint shape_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "R", IC_LOCK }, { "A", IC_ELLIPSE }, { "B", IC_FILL },
 		{ "|", IC_WIDTH }, { "=", IC_LAYERS }, { "SEL", IC_PALETTE }, { "Y", IC_SELECT }, { "ST", IC_MENU } };
-	static const Hint sel_[] = { { "O", IC_SELECT }, { "+", IC_PAN }, { "L R", IC_WIDTH }, { "SEL", IC_PALETTE },
+	static const Hint sel_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O", IC_SELECT }, { "+", IC_PAN }, { "L R", IC_WIDTH }, { "SEL", IC_PALETTE },
 		{ "X", IC_TRASH }, { "A", IC_NODES }, { "ST", IC_ROTATE }, { "B", IC_BACK } };
 	static const Hint xf_[] = { { "=", IC_ROTATE }, { "|", IC_ZOOM }, { "L R", IC_ORDER },
 		{ "SEL", IC_FILL }, { "ST", IC_CHECK }, { "B", IC_BACK } };
-	static const Hint node_[] = { { "L R", IC_PREVNEXT }, { "A", IC_GRAB }, { "+", IC_PAN }, { "Y", IC_CURVE },
+	static const Hint node_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "L R", IC_PREVNEXT }, { "A", IC_GRAB }, { "+", IC_PAN }, { "Y", IC_CURVE },
 		{ "X", IC_TRASH }, { "SEL", IC_PLUS }, { "ST", IC_LOOP }, { "B", IC_BACK } };
 	static const Hint menu_[] = { { "|", IC_PAN }, { "A", IC_CHECK }, { "B", IC_BACK } };
 	static const Hint pick_[] = { { "SEL", IC_CHECK } };
@@ -1335,6 +1335,9 @@ int main(void)
 	bool atHome = healthy, zoomUsed = false;
 	int  still = 0;                       // quadros sem nada mudar embaixo
 	float seen[4] = { 0, 0, 0, 0 };
+	bool  panning = false;                 // L + caneta arrastando a vista
+	int   panX = 0, panY = 0;
+	float lastCurX = -1, lastCurY = -1;
 	if (atHome) filesRefresh(NULL);
 
 	C2D_TextBuf textBuf = C2D_TextBufNew(1024);
@@ -1357,18 +1360,56 @@ int main(void)
 		if (!atHome && !menuOpen && !picker) {
 			int step = ((kDown & KEY_ZR) ? 1 : 0) - ((kDown & KEY_ZL) ? 1 : 0);
 			if (kDown & KEY_L) zoomUsed = false;
+			int undoReq = 0;             // desfazer e refazer so em combinacao
 			if (kHeld & KEY_L) {
-				if (kDown & KEY_DUP)   step = 1;
-				if (kDown & KEY_DDOWN) step = -1;
-				if (step) zoomUsed = true;
-				kDown &= ~(KEY_L | KEY_DUP | KEY_DDOWN);
-			} else if ((kUp & KEY_L) && !zoomUsed) {
+				if (kDown & KEY_DUP)    step = 1;
+				if (kDown & KEY_DDOWN)  step = -1;
+				if (kDown & KEY_DLEFT)  undoReq = -1;
+				if (kDown & KEY_DRIGHT) undoReq = 1;
+				if (step || undoReq) zoomUsed = true;
+				kDown &= ~(KEY_L | KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
+				} else if ((kUp & KEY_L) && !zoomUsed) {
 				kDown |= KEY_L;
+			}
+			if (!panning && (kHeld & KEY_L) && (kDown & KEY_TOUCH) && pen != 2 && pen != 4 && !drag) {
+				touchPosition t;
+				hidTouchRead(&t);
+				panning = true;
+				panX = t.px; panY = t.py;
+			}
+			if (panning) {
+				if (kHeld & KEY_TOUCH) {
+					touchPosition t;
+					hidTouchRead(&t);
+					vx -= (t.px - panX) / vz;
+					vy -= (t.py - panY) / vz;
+					panX = t.px; panY = t.py;
+				} else {
+					panning = false;
+				}
+				kDown &= ~KEY_TOUCH; kHeld &= ~KEY_TOUCH; kUp &= ~KEY_TOUCH;
+				zoomUsed = true;                // soltar o L nao desfaz
 			}
 			if ((tool && !selMode && !nodeMode) || (selMode && !xform)) {
 				if (kDown & KEY_R) rUsed = false;
 				if (kHeld & KEY_R) kDown &= ~KEY_R;
 				else if ((kUp & KEY_R) && !rUsed) kDown |= KEY_R;
+			}
+			if (undoReq && healthy && pen != 2 && pen != 4 && !drag && !panning) {
+				grabbed = GRAB_NONE;
+				if (undoReq < 0) undoDo();
+				else             undoRedo();
+				// a edicao em curso tem que enxergar o resultado
+				Layer *L = &layer[active];
+				if (nodeMode && selPath >= 0 && selPath < L->paths) {
+					if (nodeIdx >= L->path[selPath].count) nodeIdx = L->path[selPath].count - 1;
+					editBaseBuild();
+				} else if (nodeMode) {
+					nodeMode = false; selMode = true; selPath = -1; nodeIdx = -1;
+					bakeLayer(active);
+				} else if (selMode && selPath >= L->paths) {
+					selPath = -1;
+				}
 			}
 			if (step && pen != 2 && pen != 4 && !drag) {
 				float cx = vx + CANVAS_W / vz / 2, cy = vy + CANVAS_H / vz / 2;
@@ -1382,13 +1423,15 @@ int main(void)
 				hidCircleRead(&pad);
 				if (pad.dx > 20 || pad.dx < -20) vx += pad.dx * 0.03f / vz;
 				if (pad.dy > 20 || pad.dy < -20) vy -= pad.dy * 0.03f / vz;
-			} else if ((selMode || nodeMode) && !(kHeld & KEY_TOUCH)) {   // a vista segue o cursor
+			} else if ((selMode || nodeMode) && !(kHeld & KEY_TOUCH) && !panning &&
+			           (step || curX != lastCurX || curY != lastCurY)) {          // a vista segue o cursor
 				float mx = 24 / vz, my = 24 / vz;
 				if (curX < vx + mx) vx = curX - mx;
 				if (curY < vy + my) vy = curY - my;
 				if (curX > vx + CANVAS_W / vz - mx) vx = curX - CANVAS_W / vz + mx;
 				if (curY > vy + CANVAS_H / vz - my) vy = curY - CANVAS_H / vz + my;
 			}
+			lastCurX = curX; lastCurY = curY;
 			if (vx > CANVAS_W - CANVAS_W / vz) vx = CANVAS_W - CANVAS_W / vz;
 			if (vy > CANVAS_H - CANVAS_H / vz) vy = CANVAS_H - CANVAS_H / vz;
 			if (vx < 0) vx = 0;
@@ -1666,8 +1709,6 @@ int main(void)
 				if (kDown & KEY_B) { if (tool) shapeFilled = !shapeFilled; else eraser = !eraser; }
 				if (kDown & KEY_DLEFT  && active > 0)           setActive(active - 1);
 				if (kDown & KEY_DRIGHT && active < NLAYERS - 1) setActive(active + 1);
-				if (kDown & KEY_L) undoDo();
-				if (kDown & KEY_R) undoRedo();
 				if (kDown & KEY_X) dropper = !dropper;
 				if (kDown & KEY_A) { tool = (tool + 1) % SH_N; eraser = dropper = false; }
 				if ((kDown & KEY_Y) && layer[active].kind == LK_VECTOR) {
@@ -1815,6 +1856,14 @@ int main(void)
 					C2D_DrawRectSolid(4, 4, 0.55f, 74, 18, UI_INK);
 					text(textBuf, s, 10, 5, 0.58f, UI_PAPER);
 				}
+			}
+			// ampliado: o fator e como mover a vista
+			if (vz > 1 && !menuOpen && !picker) {
+				char s[12];
+				snprintf(s, sizeof s, "%dx  L +", (int)vz);
+				C2D_DrawRectSolid(4, 192, 0.55f, 76, 18, UI_INK);
+				text(textBuf, s, 9, 193, 0.58f, UI_PAPER);
+				uiIcon(IC_PAN, 61, 194, UI_PAPER, 0.58f);
 			}
 			drawHints(textBuf, menuOpen, picker);
 		}

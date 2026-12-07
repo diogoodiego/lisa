@@ -66,7 +66,8 @@ perfil de teclado como este:
 |---|---|---|---|---|---|---|---|---|---|
 | Tecla | A | S | Z | X | Q | W | M | N | setas |
 
-Se uma tecla não responder, segure um instante em vez de só tocar.
+Se uma tecla não responder, segure um instante em vez de só tocar. Esse perfil
+não mapeia o Circle Pad; para mover a vista, segure `Q` e arraste o mouse.
 
 O cartão SD do emulador fica em `%APPDATA%\Azahar\sdmc\3dsilu\`.
 
@@ -104,10 +105,14 @@ cima; toque de novo para abrir.
 ### Zoom
 
 Vale em todos os modos do editor: segure `L` e use o D-pad cima/baixo (ou
-`ZL`/`ZR` no New 3DS), até 8×. O Circle Pad move a vista ao desenhar; na
-seleção e nos nós, a vista segue o cursor. Um toque curto em `L` continua
-sendo a ação do `L`. A tela de cima mostra sempre o canvas inteiro, com um
-retângulo na área ampliada, e uma barra com os botões do modo atual.
+`ZL`/`ZR` no New 3DS), até 8×. Para mover a vista, segure `L` e arraste na
+tela; ao desenhar, o Circle Pad também move. Na seleção e nos nós, a vista
+segue o cursor, e um toque curto em `L` continua sendo a ação própria dele.
+A tela de cima mostra sempre o canvas inteiro, com um retângulo na área
+ampliada, e uma barra com os botões do modo atual.
+
+Desfazer e refazer pedem `L` + D-pad de propósito: tocar um botão sozinho não
+mexe no histórico.
 
 ### Desenhando
 
@@ -116,7 +121,7 @@ retângulo na área ampliada, e uma barra com os botões do modo atual.
 | Touch | desenhar |
 | D-pad ↑/↓ | tamanho do pincel |
 | D-pad ←/→ | trocar de camada |
-| L / R | desfazer / refazer |
+| L + D-pad ← / → | desfazer / refazer (em todos os modos do editor) |
 | B | borracha (em camada vetorial, apaga o caminho tocado); com forma ativa, preenchida ou só contorno |
 | A | ferramenta: pincel, retângulo, elipse, linha |
 | Select | painel: espessura, cor, opacidade e conta-gotas |
