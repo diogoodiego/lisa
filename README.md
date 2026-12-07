@@ -143,7 +143,9 @@ ainda troca o tipo de uma camada vazia.
 
 Vale em todos os modos do editor: Circle Pad para cima aproxima, para baixo
 afasta, de 1× a 8×. `L` + D-pad cima/baixo (ou `ZL`/`ZR` no New 3DS) pula em
-passos de 2×. Para mover a vista, segure `L` e arraste na tela com a caneta.
+passos de 2×. Para mover a vista, arraste na aba **Mover** ou, em qualquer
+ferramenta, segure `L` e arraste. Ela passa da borda do papel até meia tela,
+então anda mesmo sem zoom; afastar até o fim recentra.
 Na seleção e nos nós, um toque curto em `L` continua sendo a ação própria dele.
 A tela de cima mostra sempre o canvas inteiro, com um retângulo na área
 ampliada, as abas de ferramenta e, acima delas, os botões do modo atual.
@@ -155,13 +157,14 @@ tem toque, cada aba traz o botão que leva até ela.
 
 | Aba | Botão | O que faz |
 |---|---|---|
-| Mover | Y | seleciona, move e redimensiona caminhos |
+| Mover | Y | arrastar anda pela vista; tocar seleciona caminhos |
 | Pincel | X | desenha; `X` de novo liga o conta-gotas |
 | Borracha | B | apaga; `B` de novo volta ao pincel |
 | Formas | A | abre a janela de formas na tela de baixo |
 
-Mover age sobre caminhos vetoriais: se a camada atual é raster, o app vai para
-a vetorial e volta para a sua quando você sai.
+Selecionar vale para caminhos vetoriais: se a camada atual é raster, o app vai
+para a vetorial e volta para a sua quando você sai. Num desenho só raster, o
+Mover apenas anda pela vista.
 
 Desfazer e refazer pedem `L` + D-pad de propósito: tocar um botão sozinho não
 mexe no histórico.
@@ -205,7 +208,10 @@ raster ela vira pixels.
 
 | Botão | Ação |
 |---|---|
-| Touch | seleciona; arrastar move; **tocar de novo no selecionado edita o traço** (modo nós) |
+| Arrastar | anda pela vista (fora do elemento selecionado) |
+| Toque | seleciona; no vazio, tira a seleção |
+| Arrastar o selecionado | move o elemento; puxar uma alça redimensiona |
+| Tocar de novo no selecionado | edita o traço (modo nós) |
 | L + Y | lista de elementos |
 | Circle Pad | zoom |
 | D-pad | empurra 1 px |
@@ -249,7 +255,7 @@ grupo dentro de grupo: agrupar um grupo com outros junta tudo num só.
 | Botão | Ação |
 |---|---|
 | **L / R** | **nó anterior / próximo ao longo do caminho** |
-| Touch | toca o nó para escolher; arrastar move o nó ou a alça |
+| Touch | toca o nó para escolher; arrastar move o nó ou a alça; arrastar fora deles anda pela vista |
 | A | pega / solta o nó ou a alça sob o cursor |
 | D-pad | empurra 1 px o que está pego |
 | Y | canto ⇄ suave no nó atual |

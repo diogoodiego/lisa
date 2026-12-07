@@ -90,6 +90,9 @@ static int  selPath = -1;
 static bool xform, drag, armed;
 static int  retap = -1;      // toque no que ja estava selecionado: editar o traco
 static bool elemOpen;        // lista de elementos aberta embaixo
+// no mover, arrastar fora da selecao anda pela vista; um toque curto escolhe
+static bool hand, handMoved;
+static int  handHit, handX, handY;
 // Painel aberto sobre uma selecao: mostra e edita o caminho (como no Figma).
 // O pincel e guardado e volta ao fechar.
 static int  pickSel = -1;
@@ -107,6 +110,30 @@ static void setActive(int i)
 {
 	active = i;
 	canvas = layer[i].px;
+}
+
+// A vista passa da borda do papel ate meia tela: da para andar mesmo sem zoom,
+// e sempre sobra desenho a vista.
+static void viewClamp(void)
+{
+	float hx = CANVAS_W / vz / 2, hy = CANVAS_H / vz / 2;
+	vx = fminf(fmaxf(vx, -hx), CANVAS_W - hx);
+	vy = fminf(fmaxf(vy, -hy), CANVAS_H - hy);
+}
+
+// Anda a vista com a caneta em (x,y) da tela. O limiar separa o toque do
+// arraste e, passado ele, a vista nao da solavanco.
+static void handDrag(int x, int y)
+{
+	int mx = x - handX, my = y - handY;
+	if (!handMoved && mx * mx + my * my < 16) return;
+	if (handMoved) {
+		vx -= mx / vz;
+		vy -= my / vz;
+		viewClamp();
+	}
+	handMoved = true;
+	handX = x; handY = y;
 }
 
 // ---------------------------------------------------------------- pincel
@@ -1120,8 +1147,9 @@ static void shapeCommit(void)
 	}
 }
 
-// Mover (como no Figma). So caminhos se movem: partindo de uma camada raster,
-// vai para a vetorial mais alta e volta para a de origem ao sair.
+// Mover: arrastar anda pela vista e, como no Figma, tocar escolhe um caminho.
+// Partindo de uma camada raster, vai para a vetorial mais alta e volta para a
+// de origem ao sair; sem nenhuma vetorial, so a vista anda.
 static void moveEnter(void)
 {
 	int li = active;
@@ -1129,11 +1157,14 @@ static void moveEnter(void)
 		li = NLAYERS - 1;
 		while (li >= 0 && layer[li].kind != LK_VECTOR) li--;
 	}
-	if (li < 0) { flashOk = false; flashFrames = 60; return; }
+	if (li < 0) li = active;
 	if (li != active) { moveFrom = active; setActive(li); }
 	selMode = true; xform = false; dropper = false;
 	selPath = nodeIdx = -1;
-	curX = CANVAS_W / 2; curY = CANVAS_H / 2;
+	hand = false;
+	// o cursor nasce no meio do que esta a vista, para ela nao pular
+	curX = fminf(fmaxf(vx + CANVAS_W / vz / 2, 0), CANVAS_W - 1);
+	curY = fminf(fmaxf(vy + CANVAS_H / vz / 2, 0), CANVAS_H - 1);
 }
 
 static void moveLeave(void)
@@ -1737,6 +1768,8 @@ int main(void)
 				vy = ay - (ay - vy) * vz / nz;
 				vz = nz;
 			}
+			// afastar ate o fim devolve o papel inteiro, no lugar
+			if (nz <= 1 && (step < 0 || pad.dy < -30)) vx = vy = 0;
 			// a vista segue o cursor movido por botao; o toque nao a arrasta
 			if ((selMode || nodeMode) && !((kHeld | kUp) & KEY_TOUCH) && !panning &&
 			    (curX != lastCurX || curY != lastCurY)) {
@@ -1747,10 +1780,7 @@ int main(void)
 				if (curY > vy + CANVAS_H / vz - my) vy = curY - CANVAS_H / vz + my;
 			}
 			lastCurX = curX; lastCurY = curY;
-			if (vx > CANVAS_W - CANVAS_W / vz) vx = CANVAS_W - CANVAS_W / vz;
-			if (vy > CANVAS_H - CANVAS_H / vz) vy = CANVAS_H - CANVAS_H / vz;
-			if (vx < 0) vx = 0;
-			if (vy < 0) vy = 0;
+			viewClamp();
 		}
 
 		// botoes crus: os atalhos com L saem de kDown, e quem esta voltando no
@@ -1868,7 +1898,7 @@ int main(void)
 				// caneta: tocar escolhe o no ou a alca; arrastar leva; soltar larga
 				if (!(kHeld & KEY_TOUCH)) {
 					if (nodeByPen) grabbed = GRAB_NONE;
-					nodeByPen = false; nodeCand = GRAB_NONE;
+					nodeByPen = hand = false; nodeCand = GRAB_NONE;
 				} else {
 					touchPosition t;
 					hidTouchRead(&t);
@@ -1880,6 +1910,9 @@ int main(void)
 							nodeCand = nodePick(p, tx, ty, nodeIdx, &i);
 							if (nodeCand) nodeIdx = i;
 						}
+						hand = !grabbed && !nodeCand;      // fora de no e alca
+						handMoved = false;
+						handX = t.px; handY = t.py;
 					} else if (!grabbed && nodeCand) {
 						float dx = tx - dragX, dy = ty - dragY;
 						if (dx * dx + dy * dy >= 9.0f / (vz * vz)) {      // um toque nao desloca
@@ -1889,6 +1922,7 @@ int main(void)
 						}
 					}
 					if (grabbed) { curX = tx; curY = ty; }
+					else if (hand) handDrag(t.px, t.py);
 				}
 				// um botao no meio do toque cancela o arraste que viria
 				if (kDown & (KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R | KEY_SELECT | KEY_START))
@@ -1950,7 +1984,6 @@ int main(void)
 			if (!drag && (kDown & (KEY_Y | KEY_B))) moveLeave();
 			if (kDown & KEY_START) xform = !xform;
 
-			float ox = curX, oy = curY;
 			touchPosition t = { 0, 0 };
 			if (kHeld & KEY_TOUCH) hidTouchRead(&t);
 			float tx = vx + t.px / vz, ty = vy + t.py / vz;
@@ -2006,19 +2039,29 @@ int main(void)
 				}
 			}
 
-			// tocar de novo no que ja esta selecionado edita o traco: vale ao
-			// soltar, se o toque nao virou arraste nem redimensionamento
+			// Fora das alcas, o toque cai em dois casos. No que ja esta
+			// selecionado: arrastar move, soltar sem arrastar edita o traco.
+			// Em qualquer outro lugar: arrastar anda pela vista, soltar sem
+			// arrastar escolhe o que estava embaixo (ou nada).
+			if (selPath >= L->paths) selPath = -1;
 			if (kDown & KEY_TOUCH) {
-				int hit = pathPick(L->path, L->paths, tx, ty, 4.0f / vz);
-				retap = (hit >= 0 && selPath >= 0 && selPath < L->paths && inUnit(L, hit, selPath)) ? hit : -1;
+				int  hit = pathPick(L->path, L->paths, tx, ty, 4.0f / vz);
+				bool onSel = hit >= 0 && selPath >= 0 && inUnit(L, hit, selPath);
+				retap = onSel ? hit : -1;
+				armed = selMode && rz < 0 && onSel;
+				hand = selMode && rz < 0 && !onSel;
+				handMoved = false;
+				handHit = hit;
+				handX = t.px; handY = t.py;
 			}
 			if (drag || rzMoved || (kDown & ~KEY_TOUCH)) retap = -1;
 
-			// so escolhe de novo quando o cursor anda: um caminho girado ou
-			// escalado continua selecionado
-			if (!drag && rz < 0 && (curX != ox || curY != oy || (kDown & KEY_TOUCH) || selPath >= L->paths))
-				selPath = pathPick(L->path, L->paths, curX, curY, 4.0f / vz);
-			if (kDown & KEY_TOUCH) armed = selMode && selPath >= 0 && rz < 0;
+			if (hand && (kHeld & KEY_TOUCH)) {
+				handDrag(t.px, t.py);
+			} else if (hand) {
+				if (!handMoved) selPath = handHit < L->paths ? handHit : -1;
+				hand = false;
+			}
 
 			// arrastar move o caminho; o limiar evita que um toque o desloque
 			if (armed && (kHeld & KEY_TOUCH) && !(kUp & KEY_TOUCH) && selPath >= 0 && editBase) {
@@ -2095,7 +2138,9 @@ int main(void)
 		} else {
 			if (kDown & KEY_DUP   && brushR < MAX_R) buildMask(++brushR);
 			if (kDown & KEY_DDOWN && brushR > 1)     buildMask(--brushR);
-			if (pen == 3 && !(kHeld & KEY_TOUCH)) pen = 0;
+			// o toque ignorado so acaba quando a caneta sai: no quadro que abre
+			// o desenho kHeld vem zerado, e a escolha deixava um ponto
+			if (pen == 3 && !(hidKeysHeld() & KEY_TOUCH)) pen = 0;
 			if (healthy && pen == 0) {
 				if (kDown & KEY_START)  { menuOpen = true; menuSel = 0; }
 				if (kDown & KEY_SELECT) picker = true;
@@ -2214,7 +2259,11 @@ int main(void)
 			C2D_DrawRectSolid(0, 0, 0.05f, 264, 198, UI_WHITE);
 			for (int i = 0; i < NLAYERS; i++)
 				C2D_DrawImageAt(layer[i].img, 0, 0, 0.1f + i * 0.05f, NULL, k, k);
-			if (vz > 1) box(vx * k, vy * k, 264 / vz, 198 / vz, UI_ACCENT, 0.4f);
+			if (vz > 1 || vx != 0 || vy != 0) {
+				float x0 = fmaxf(vx, 0) * k, x1 = fminf(vx + CANVAS_W / vz, CANVAS_W) * k;
+				float y0 = fmaxf(vy, 0) * k, y1 = fminf(vy + CANVAS_H / vz, CANVAS_H) * k;
+				box(x0, y0, x1 - x0, y1 - y0, UI_ACCENT, 0.4f);
+			}
 			if (elemOpen) elemDrawTop(k);
 			else if (selMode || nodeMode)
 				C2D_DrawCircleSolid(curX * k, curY * k, 0.45f, 2.5f, UI_ACCENT);
@@ -2291,13 +2340,14 @@ int main(void)
 		else if (still < 100) still++;
 		busyShown = false;
 		if (still < 4) {
-		C2D_TargetClear(bot, atHome ? UI_BG : UI_WHITE);
+		C2D_TargetClear(bot, UI_BG);
 		C2D_SceneBegin(bot);
 		if (atHome) {
 			if (!playFile) homeDrawBottom(textBuf);
 		} else if (elemOpen) {
 			elemDraw(textBuf);
 		} else {
+			C2D_DrawRectSolid(-vx * vz, -vy * vz, 0.05f, CANVAS_W * vz, CANVAS_H * vz, UI_WHITE);
 			for (int i = 0; i < NLAYERS; i++) {
 				float z = 0.1f + i * 0.1f;
 				// ampliado, o vetor e redesenhado das curvas; durante o
