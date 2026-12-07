@@ -19,7 +19,8 @@ enum {
 	IC_CURVE, IC_LOOP, IC_GRAB, IC_WIDTH, IC_ORDER, IC_BACK, IC_CHECK,
 	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER,
 	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK,     // as tres formas ficam juntas
-	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP, IC_UNLOCK, IC_GEAR
+	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP, IC_UNLOCK, IC_EYE, IC_EYE_OFF,
+	IC_UP, IC_DOWN
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -95,8 +96,14 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 	case IC_GROUP: box(x+1,y+1,12,12,c,z); C2D_DrawRectSolid(x+3,y+3,z,5,5,c); C2D_DrawRectSolid(x+7,y+7,z,4,4,c); break;
 	case IC_UNGROUP: box(x+1,y+1,6,6,c,z); box(x+8,y+8,5,5,c,z); break;
 	case IC_UNLOCK: box(x+1,y+6,9,7,c,z); ln(x+7,y+6,x+7,y+1,c,z); ln(x+7,y+1,x+13,y+1,c,z); ln(x+13,y+1,x+13,y+5,c,z); break;
-	case IC_GEAR: for (int i = 0; i < 3; i++) { ln(x+1,y+3+i*4,x+13,y+3+i*4,c,z);
-		C2D_DrawRectSolid(x+(i == 1 ? 3 : 8),y+1+i*4,z,3,5,c); } break;
+	case IC_EYE: case IC_EYE_OFF:
+		ln(x,y+7,x+4,y+3,c,z); ln(x+4,y+3,x+10,y+3,c,z); ln(x+10,y+3,x+14,y+7,c,z);
+		ln(x+14,y+7,x+10,y+11,c,z); ln(x+10,y+11,x+4,y+11,c,z); ln(x+4,y+11,x,y+7,c,z);
+		C2D_DrawCircleSolid(x+7,y+7,z,2.2f,c);
+		if (id == IC_EYE_OFF) ln(x+2,y+13,x+12,y+1,c,z);
+		break;
+	case IC_UP: tri(x+7,y+1,x+1,y+8,x+13,y+8,c,z); C2D_DrawRectSolid(x+5,y+8,z,4,5,c); break;
+	case IC_DOWN: tri(x+7,y+13,x+1,y+6,x+13,y+6,c,z); C2D_DrawRectSolid(x+5,y+1,z,4,5,c); break;
 	default: break;
 	}
 }

@@ -23,6 +23,7 @@ typedef struct {
 	s16 ix, iy;      // alca de entrada, relativa ao no
 	s16 ox, oy;      // alca de saida, relativa
 	u8  smooth;      // alcas espelhadas
+	u16 w;           // espessura em 1/256 da do caminho; 0 = igual a ela
 } Node;
 
 typedef struct {
@@ -35,6 +36,64 @@ typedef struct {
 	u8    group;     // 0 = solto; mesmo numero = mesmo grupo, sempre vizinhos
 	bool  locked;    // bloqueado: o toque no canvas passa por ele
 } Path;
+
+// ------------------------------------------------- espessura por no
+//
+// Cada no guarda quanto ele e mais grosso ou fino que o caminho, entao mudar a
+// espessura do elemento mantem a proporcao entre os nos. Entre dois nos a
+// espessura varia em linha reta.
+
+#define W_ONE   256
+#define W_MIN   1
+#define W_MAX   64
+
+static float nodeWidth(const Path *p, int i)
+{
+	float v = p->n[i].w ? p->width * (float)p->n[i].w / W_ONE : p->width;
+	return v < W_MIN ? W_MIN : v > W_MAX ? W_MAX : v;
+}
+
+static void nodeSetWidth(Path *p, int i, float px)
+{
+	if (px < W_MIN) px = W_MIN;
+	if (px > W_MAX) px = W_MAX;
+	int k = (int)lrintf(px * W_ONE / (p->width ? p->width : 1));
+	if (k < 1) k = 1;
+	if (k > 65535) k = 65535;
+	p->n[i].w = k == W_ONE ? 0 : (u16)k;
+}
+
+static bool pathVariable(const Path *p)
+{
+	for (int i = 0; i < p->count; i++)
+		if (p->n[i].w) return true;
+	return false;
+}
+
+static float pathMaxWidth(const Path *p)
+{
+	if (!pathVariable(p)) return p->width;
+	float m = 0;
+	for (int i = 0; i < p->count; i++) m = fmaxf(m, nodeWidth(p, i));
+	return m;
+}
+
+// Os quatro cantos que ligam dois circulos pelas tangentes (x,y de cada um):
+// com os circulos nas pontas, a borda sai lisa. false se um ja contem o outro.
+static bool taperQuad(float x0, float y0, float r0, float x1, float y1, float r1, float q[8])
+{
+	float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+	if (len <= fabsf(r0 - r1) + 0.01f) return false;
+	dx /= len; dy /= len;
+	float s = (r0 - r1) / len, c = sqrtf(1 - s * s);
+	float ax = -dy * c + dx * s, ay = dx * c + dy * s;      // lado esquerdo
+	float bx =  dy * c + dx * s, by = -dx * c + dy * s;     // lado direito
+	q[0] = x0 + ax * r0; q[1] = y0 + ay * r0;
+	q[2] = x1 + ax * r1; q[3] = y1 + ay * r1;
+	q[4] = x1 + bx * r1; q[5] = y1 + by * r1;
+	q[6] = x0 + bx * r0; q[7] = y0 + by * r0;
+	return true;
+}
 
 // ------------------------------------------------------------ geometria
 
@@ -117,7 +176,7 @@ static bool pathFit(Path *p, const float *x, const float *y, int n,
 		if (keep[i]) { kx[m] = x[i]; ky[m] = y[i]; m++; }
 	if (m < 2) return false;
 
-	Node *nodes = (Node *)malloc(sizeof(Node) * m);
+	Node *nodes = (Node *)calloc(m, sizeof(Node));
 	if (!nodes) return false;
 
 	for (int i = 0; i < m; i++) {
@@ -345,6 +404,28 @@ static float pathDist2(const Path *p, float px, float py)
 	return best;
 }
 
+// Como o anterior, mas so conta o trecho cuja espessura alcanca o ponto: a
+// ponta fina de um traco nao herda a folga da parte grossa.
+static float pathHit2(const Path *p, float px, float py, float slack)
+{
+	float best = 1e9f, ax = 0, ay = 0;
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
+		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
+		int st = bezierSteps(a, b);
+		bezierPoint(a, b, 0.0f, &ax, &ay);
+		for (int k = 1; k <= st; k++) {
+			float bx, by;
+			bezierPoint(a, b, (float)k / st, &bx, &by);
+			float d = segDist2(px, py, ax, ay, bx, by);
+			float tol = (wa + (wb - wa) * (k - 0.5f) / st) * 0.5f + slack;
+			if (d <= tol * tol && d < best) best = d;
+			ax = bx; ay = by;
+		}
+	}
+	return best;
+}
+
 // Caminho mais proximo dentro da folga, ou -1. Forca bruta com pre-filtro de
 // caixa: 500 caminhos x 25 segmentos sao ~12 mil testes, microssegundos.
 // Nenhuma quadtree.
@@ -354,12 +435,13 @@ static int pathPick(const Path *list, int n, float px, float py, float slack)
 	float best = 1e9f;
 	for (int i = 0; i < n; i++) {
 		if (list[i].locked) continue;
-		float tol = list[i].width * 0.5f + slack;
+		float tol = pathMaxWidth(&list[i]) * 0.5f + slack;
 		float x0, y0, x1, y1;
 		pathBBox(&list[i], &x0, &y0, &x1, &y1);
 		if (px < x0 - tol || px > x1 + tol || py < y0 - tol || py > y1 + tol)
 			continue;
-		float d = pathDist2(&list[i], px, py);
+		float d = pathVariable(&list[i]) ? pathHit2(&list[i], px, py, slack)
+		                                 : pathDist2(&list[i], px, py);
 		// dentro do preenchimento tambem acerta, perdendo para um contorno perto
 		if (d > tol * tol && list[i].filled && list[i].closed && pathInside(&list[i], px, py))
 			d = tol * tol;
@@ -439,6 +521,10 @@ static bool pathSplit(Path *p, int s, float t)
 	m->ix = dx - m->x; m->iy = dy - m->y;
 	m->ox = ex - m->x; m->oy = ey - m->y;
 	m->smooth = 0;       // as alcas tem comprimentos diferentes: nao espelhar
+	// a espessura no corte e a que o traco ja tinha ali
+	int wa = a->w ? a->w : W_ONE, wb = b->w ? b->w : W_ONE;
+	int wm = (int)lrintf(wa + (wb - wa) * t);
+	m->w = wm == W_ONE ? 0 : (u16)wm;
 	a->ox = ax - x0; a->oy = ay - y0; a->smooth = 0;
 	b->ix = cx - x3; b->iy = cy - y3; b->smooth = 0;
 
@@ -471,20 +557,6 @@ static void pathToggleSmooth(Path *p, int i)
 	}
 	n->ix = -n->ox; n->iy = -n->oy;
 	n->smooth = 1;
-}
-
-// Segmento e t mais proximos do ponto, por amostragem.
-static int pathNearest(const Path *p, float px, float py, float *tOut)
-{
-	int best = -1; float bd = 1e9f;
-	for (int s = 0; s < pathSegs(p); s++)
-		for (int k = 1; k < 48; k++) {       // as pontas ja sao nos
-			float x, y, t = k / 48.0f;
-			bezierPoint(&p->n[s], &p->n[(s + 1) % p->count], t, &x, &y);
-			float d = (x - px) * (x - px) + (y - py) * (y - py);
-			if (d < bd) { bd = d; best = s; *tOut = t; }
-		}
-	return best;
 }
 
 static bool editSelfTest(void)
@@ -578,6 +650,7 @@ static void nodeSet(Node *n, float x, float y, float ix, float iy, float ox, flo
 	n->ix = clamp16(ix * SUB); n->iy = clamp16(iy * SUB);
 	n->ox = clamp16(ox * SUB); n->oy = clamp16(oy * SUB);
 	n->smooth = smooth;
+	n->w = 0;
 }
 
 // Forma entre dois cantos. false se faltar memoria.

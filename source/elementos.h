@@ -1,4 +1,4 @@
-// Lista de elementos da camada vetorial (L + Y): marcar, agrupar, separar,
+// Lista de elementos da camada vetorial (menu, aba Camadas): marcar, agrupar, separar,
 // reordenar, bloquear e apagar. Incluido por main.c depois de home.h, que traz text().
 #pragma once
 
@@ -42,10 +42,10 @@ static void elemShow(void)
 {
 	if (nodeMode) { nodeMode = false; selMode = true; nodeIdx = -1; bakeLayer(active); }
 	if (!selMode) moveEnter();
-	if (!selMode) return;              // nao ha camada vetorial
+	fromShape = false;
 	elemOpen = true;
 	grabbed = GRAB_NONE;
-	armed = false;
+	armed = hand = rot = false;
 	retap = rz = -1;
 	elSel = elScroll = 0;
 	elemRebuild(selPath);
@@ -55,14 +55,18 @@ static void elemClose(void)
 {
 	Layer *L = &layer[active];
 	elemOpen = false;
-	xform = false;
 	selPath = elN ? elUnit[elSel] : -1;
-	if (selPath >= 0 && (L->locked || L->path[selPath].locked)) selPath = -1;
+	if (selPath >= 0 && (layerShut(active) || L->path[selPath].locked)) selPath = -1;
 	if (selPath >= 0) {                // a vista ampliada vai ate o escolhido
 		float b[4];
 		unitBBox(L, selPath, b);
 		curX = fminf(fmaxf((b[0] + b[2]) / 2, 0), CANVAS_W - 1);
 		curY = fminf(fmaxf((b[1] + b[3]) / 2, 0), CANVAS_H - 1);
+		if (curX < vx || curX > vx + CANVAS_W / vz || curY < vy || curY > vy + CANVAS_H / vz) {
+			vx = curX - CANVAS_W / vz / 2;
+			vy = curY - CANVAS_H / vz / 2;
+			viewClamp();
+		}
 	}
 }
 
@@ -97,7 +101,7 @@ static void elemAction(int act)
 	static bool mark[PATHS_MAX];
 	const Layer *L = &layer[active];
 	if (!elN) return;
-	if (L->locked) { lockWarn("Camada bloqueada"); return; }
+	if (layerShut(active)) { lockWarn(L->hidden ? "Camada oculta" : "Camada bloqueada"); return; }
 	int  focus = elUnit[elSel];
 	bool ok = true;
 
@@ -132,22 +136,20 @@ static void elemAction(int act)
 	elemRebuild(focus);
 }
 
+// Anda uma pagina; o foco vai junto, para a acao nunca cair no que nao se ve.
+static void elemScrollBy(int d)
+{
+	elScroll += d * (EL_ROWS - 1);
+	if (elScroll > elN - EL_ROWS) elScroll = elN - EL_ROWS;
+	if (elScroll < 0) elScroll = 0;
+	if (elSel < elScroll) elSel = elScroll;
+	if (elSel >= elScroll + EL_ROWS) elSel = elScroll + EL_ROWS - 1;
+}
+
 static void elemInput(u32 kDown)
 {
-	if (kDown & (KEY_B | KEY_START)) { elemClose(); return; }
-	if (elN && (kDown & KEY_DUP))   elSel = (elSel + elN - 1) % elN;
-	if (elN && (kDown & KEY_DDOWN)) elSel = (elSel + 1) % elN;
 	if (elSel < elScroll) elScroll = elSel;
 	if (elSel >= elScroll + EL_ROWS) elScroll = elSel - EL_ROWS + 1;
-
-	if (elN && (kDown & KEY_A)) elemToggle(elSel);
-	if (kDown & KEY_Y)      elemAction(EA_GROUP);
-	if (kDown & KEY_SELECT) elemAction(EA_UNGROUP);
-	if (kDown & KEY_R)      elemAction(EA_UP);
-	if (kDown & KEY_L)      elemAction(EA_DOWN);
-	if (kDown & KEY_X)      elemAction(EA_DELETE);
-	if (kDown & (KEY_DLEFT | KEY_DRIGHT)) elemAction(EA_LOCK);
-
 	if (!(kDown & KEY_TOUCH)) return;
 	touchPosition t;
 	hidTouchRead(&t);
@@ -156,6 +158,8 @@ static void elemInput(u32 kDown)
 	} else if (t.py < EL_TOP) {
 		if (t.px >= 282)      elemClose();
 		else if (t.px >= 246) layerToggleLock();
+		else if (t.px >= 210) elemScrollBy(1);
+		else if (t.px >= 174) elemScrollBy(-1);
 	} else {
 		int row = elScroll + (t.py - EL_TOP) / EL_STEP;
 		if (row >= elN || row >= elScroll + EL_ROWS) return;
@@ -165,8 +169,8 @@ static void elemInput(u32 kDown)
 			static bool mark[PATHS_MAX];
 			const Layer *L = &layer[active];
 			for (int i = 0; i < L->paths; i++) mark[i] = inUnit(L, i, elUnit[row]);
-			if (L->locked) lockWarn("Camada bloqueada");
-			else           pathsLock(mark);
+			if (layerShut(active)) lockWarn("Camada fechada");
+			else                   pathsLock(mark);
 		} else if (row == elSel) elemClose();          // tocar de novo escolhe
 		else                   elSel = row;
 	}
@@ -197,8 +201,14 @@ static void elemDraw(C2D_TextBuf buf)
 	const Layer *L = &layer[active];
 	char s[32];
 	C2D_DrawRectSolid(0, 0, 0.05f, CANVAS_W, CANVAS_H, UI_BG);
-	snprintf(s, sizeof s, "Elementos da camada %d", active + 1);
+	snprintf(s, sizeof s, "Camada %d: elementos", active + 1);
 	text(buf, s, 10, 7, 0.2f, UI_TEXT);
+	if (elN > EL_ROWS) {
+		uiRound(176, 4, 32, 22, 6, UI_SURF2, 0.1f);
+		uiIcon(IC_UP, 185, 8, elScroll ? UI_TEXT : UI_TRACK, 0.2f);
+		uiRound(212, 4, 32, 22, 6, UI_SURF2, 0.1f);
+		uiIcon(IC_DOWN, 221, 8, elScroll < elN - EL_ROWS ? UI_TEXT : UI_TRACK, 0.2f);
+	}
 	uiRound(284, 4, 30, 22, 6, UI_SURF2, 0.1f);
 	uiIcon(IC_BACK, 292, 8, UI_TEXT, 0.2f);
 	// o cadeado da camada

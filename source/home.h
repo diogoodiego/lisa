@@ -55,12 +55,13 @@ static void docReset(void)
 	undoCount = undoPos = 0;
 	for (int i = 0; i < NLAYERS; i++) {
 		pathsClear(i);
-		layer[i].locked = false;
+		layer[i].locked = layer[i].hidden = false;
 		layer[i].kind = (i == NLAYERS - 1) ? LK_VECTOR : LK_RASTER;
 		for (int y = 0; y < CANVAS_H; y++) memset(layer[i].px + y * TEX_W, 0, CANVAS_W * 4);
 	}
 	setActive(0);
-	selMode = nodeMode = xform = drag = picker = eraser = dropper = stroking = shapeWin = false;
+	selMode = nodeMode = drag = rot = picker = eraser = dropper = stroking = shapeWin = false;
+	fromShape = false;
 	moveFrom = -1;
 	selPath = nodeIdx = rz = pickSel = retap = -1;
 	elemOpen = false;
@@ -322,7 +323,7 @@ static bool playStart(void)
 
 // ---------------------------------------------------------- tela inicial
 
-enum { HA_NEW, HA_OPEN, HA_COPY, HA_RENAME, HA_DELETE, HA_PLAY, HA_CONFIG, HA_N };
+enum { HA_NEW, HA_OPEN, HA_COPY, HA_RENAME, HA_DELETE, HA_PLAY, HA_UP, HA_DOWN, HA_N };
 
 // false quando o app deve fechar. *open vira true ao entrar no editor.
 static bool homeInput(u32 kDown, bool *open)
@@ -348,7 +349,6 @@ static bool homeInput(u32 kDown, bool *open)
 	}
 	if (askNew) {
 		int pick = -1;
-		if (kDown & (KEY_DLEFT | KEY_DRIGHT)) newKind = newKind == LK_RASTER ? LK_VECTOR : LK_RASTER;
 		if (kDown & KEY_A) pick = newKind;
 		if (kDown & KEY_B) askNew = false;
 		if (kDown & KEY_TOUCH) {
@@ -364,10 +364,7 @@ static bool homeInput(u32 kDown, bool *open)
 		}
 		return true;
 	}
-	kDown = bindMap(CX_HOME, kDown, 0);       // as janelas acima usam botoes fixos
 	if (kDown & KEY_START) return false;
-	if (kDown & KEY_DUP)   filesSelect(fileSel - 1);
-	if (kDown & KEY_DDOWN) filesSelect(fileSel + 1);
 
 	int act = -1;
 	if (kDown & KEY_TOUCH) {
@@ -380,13 +377,7 @@ static bool homeInput(u32 kDown, bool *open)
 			}
 		}
 	}
-	if (kDown & KEY_A)      act = nFiles ? HA_OPEN : HA_NEW;
-	if (kDown & KEY_Y)      act = HA_NEW;
-	if (kDown & KEY_L)      act = HA_COPY;
-	if (kDown & KEY_SELECT) act = HA_RENAME;
-	if (kDown & KEY_X)      act = HA_DELETE;
-	if (kDown & KEY_R)      act = HA_PLAY;
-	if (kDown & KEY_B)      act = HA_CONFIG;
+	if (kDown & KEY_A) act = nFiles ? HA_OPEN : HA_NEW;
 
 	bool ok = true;
 	switch (act) {
@@ -396,7 +387,8 @@ static bool homeInput(u32 kDown, bool *open)
 	case HA_RENAME: ok = fileRename(); break;
 	case HA_DELETE: askDelete = nFiles > 0; break;
 	case HA_PLAY:   ok = playStart(); break;
-	case HA_CONFIG: configShow(); break;
+	case HA_UP:     filesSelect(fileSel - (ROWS - 1)); break;
+	case HA_DOWN:   filesSelect(fileSel + (ROWS - 1)); break;
 	default: return true;
 	}
 	if (!ok) { flashOk = false; flashFrames = 90; }
@@ -419,15 +411,14 @@ static void homeDrawTop(C2D_TextBuf buf)
 		uiLegend(buf, h, 2, 216, 24);
 		return;
 	}
-	if (previewOk)
+	if (previewOk) {
 		for (int i = 0; i < NLAYERS; i++)
-			C2D_DrawImageAt(layer[i].img, 56, 0, 0.2f + i * 0.05f, NULL, 0.9f, 0.9f);
-	else
+			if (!layer[i].hidden)
+				C2D_DrawImageAt(layer[i].img, 56, 0, 0.2f + i * 0.05f, NULL, 0.9f, 0.9f);
+	} else
 		text(buf, nFiles ? "Arquivo ilegivel" : "Nenhum desenho ainda", 130, 98, 0.3f, UI_INK);
-	static const HintDef d[] = { H1(ATL_OPEN, IC_OPEN), H1(ATL_NEW, IC_PLUS), H1(ATL_COPY, IC_COPY),
-		H1(ATL_RENAME, IC_PENCIL), H1(ATL_ERASEDOC, IC_TRASH), H1(ATL_PLAY, IC_PLAY),
-		H1(ATL_CONFIG, IC_GEAR), H1(ATL_QUIT, IC_POWER) };
-	bindLegend(buf, d, 8, 216, 24);
+	static const Hint d[] = { { "A", IC_OPEN }, { "Start", IC_POWER } };
+	uiLegend(buf, d, 2, 216, 24);
 }
 
 static void homeDrawBottom(C2D_TextBuf buf)
@@ -440,10 +431,15 @@ static void homeDrawBottom(C2D_TextBuf buf)
 		if (on) uiIcon(IC_OPEN, 292, r * 40 + 13, UI_TEXT, 0.3f);
 	}
 	if (!nFiles) uiIcon(IC_PLUS, 153, 90, UI_MUTED, 0.2f);
-	static const u8 icon[HA_N] = { IC_PLUS, IC_OPEN, IC_COPY, IC_PENCIL, IC_TRASH, IC_PLAY, IC_GEAR };
+	static const u8 icon[HA_N] = { IC_PLUS, IC_OPEN, IC_COPY, IC_PENCIL, IC_TRASH, IC_PLAY, IC_UP, IC_DOWN };
+	static const char *name[HA_N] = { "Novo", "Abrir", "Copiar", "Nome", "Apagar", "Filme", "Acima", "Abaixo" };
 	C2D_DrawRectSolid(0, 200, 0.4f, 320, 40, UI_SURF);
-	for (int i = 0; i < HA_N; i++)
-		uiIcon(icon[i], i * 320 / HA_N + 160 / HA_N - 7, 213, UI_TEXT, 0.5f);
+	for (int i = 0; i < HA_N; i++) {
+		C2D_Text t;
+		float cx = i * 320 / HA_N + 160 / HA_N, tw = uiTextW(buf, &t, name[i], 0.38f);
+		uiIcon(icon[i], cx - 7, 205, UI_TEXT, 0.5f);
+		uiText(&t, cx - tw / 2, 222, 0.5f, 0.38f, UI_MUTED);
+	}
 	if (askNew) {
 		C2D_DrawRectSolid(0, 0, 0.6f, 320, 240, UI_SCRIM);
 		uiRound(24, 48, 272, 140, 16, UI_SURF, 0.7f);

@@ -17,7 +17,6 @@
 #include "proj.h"
 #include "vetor.h"
 #include "ui.h"
-#include "atalhos.h"
 #include <sys/stat.h>
 
 #define CANVAS_W 320
@@ -50,6 +49,7 @@ typedef struct {
 	u16       paths;      // validos agora
 	u16       pathsHi;    // alocados (os acima de paths esperam refazer)
 	bool      locked;     // nada nela muda (menos pelo desfazer)
+	bool      hidden;     // nao aparece, nao exporta e nao recebe traco
 } Layer;
 
 static Layer layer[NLAYERS];
@@ -67,7 +67,8 @@ static u32  brushRGB;
 static int  opacity = 255;
 static bool dropper;
 static int  tool;                     // SH_BRUSH ou a forma ativa
-static bool shapeFilled, rUsed;
+static bool shapeFilled;
+static bool fromShape;                // o mover abriu sozinho, pela forma criada
 static bool shapeWin;                 // janela de formas aberta embaixo
 static int  shapeSel;                 // cartao marcado nela
 static int  moveFrom = -1;            // camada de volta ao sair do mover
@@ -89,7 +90,8 @@ static int  idleFrames;
 
 static bool selMode;
 static int  selPath = -1;
-static bool xform, drag, armed;
+static bool drag, armed, rot;         // rot: girando pela alca
+static float rotC[2], rotA0;          // centro e angulo de onde o giro partiu
 static int  retap = -1;      // toque no que ja estava selecionado: editar o traco
 static bool elemOpen;        // lista de elementos aberta embaixo
 // no mover, arrastar fora da selecao anda pela vista; um toque curto escolhe
@@ -112,6 +114,12 @@ static void setActive(int i)
 {
 	active = i;
 	canvas = layer[i].px;
+}
+
+// camada que o toque nao altera
+static bool layerShut(int i)
+{
+	return layer[i].locked || layer[i].hidden;
 }
 
 // A vista passa da borda do papel ate meia tela: da para andar mesmo sem zoom,
@@ -140,13 +148,18 @@ static void handDrag(int x, int y)
 
 // ---------------------------------------------------------------- pincel
 
-static void buildMask(int r)
+static int stampR;      // meia largura da mascara montada
+
+// Raio fracionario para o traco que afina e engrossa sem degraus.
+static void buildMaskF(float r)
 {
-	int   dim   = 2 * r + 1;
+	int   c     = (int)ceilf(r);
+	int   dim   = 2 * c + 1;
 	float inner = r * 0.65f;          // miolo cheio, borda suave nos 35% de fora
+	stampR = c;
 	for (int y = 0; y < dim; y++) {
 		for (int x = 0; x < dim; x++) {
-			float dx = (float)x - r, dy = (float)y - r;
+			float dx = (float)x - c, dy = (float)y - c;
 			float d  = sqrtf(dx * dx + dy * dy);
 			float a;
 			if (d <= inner)   a = 1.0f;
@@ -155,6 +168,11 @@ static void buildMask(int r)
 			mask[y * MASK_DIM + x] = (u8)(a * 255.0f + 0.5f);
 		}
 	}
+}
+
+static void buildMask(int r)
+{
+	buildMaskF(r);
 }
 
 // Pinta (ou apaga) um pixel com alpha "reto": a cor nao escurece sobre
@@ -193,7 +211,7 @@ static void strokeBegin(void)
 
 static void stamp(int cx, int cy)
 {
-	int r = brushR, dim = 2 * r + 1;
+	int r = stampR, dim = 2 * r + 1;
 	int x0 = cx - r, y0 = cy - r;
 
 	int sx = x0 < 0 ? -x0 : 0;
@@ -624,12 +642,74 @@ static void clearLayer(void)
 		memset(canvas + y * TEX_W, 0, CANVAS_W * 4);   // transparente
 }
 
+// "Limpar camada": um passo de desfazer. Na vetorial tem que guardar a lista,
+// porque so a contagem nao protege os caminhos de um traco novo.
+static bool layerWipe(void)
+{
+	Layer *L = &layer[active];
+	if (layerShut(active)) return false;
+	if (L->kind == LK_VECTOR) {
+		if (!L->paths || !undoPushList()) return false;
+		for (int i = 0; i < L->paths; i++) pathFree(&L->path[i]);
+		L->paths = L->pathsHi = 0;
+		clearLayer();
+	} else {
+		undoPush();
+		clearLayer();
+	}
+	return true;
+}
+
+// Troca a camada ativa com a vizinha de cima (dir > 0) ou de baixo. Tudo que
+// aponta camada pelo numero acompanha, inclusive o historico.
+static bool layerShift(int dir)
+{
+	int a = active, b = active + (dir > 0 ? 1 : -1);
+	if (b < 0 || b >= NLAYERS) return false;
+	static Layer t;
+	t = layer[a]; layer[a] = layer[b]; layer[b] = t;
+	layer[a].img.tex = &layer[a].tex;
+	layer[b].img.tex = &layer[b].tex;
+	for (int i = 0; i < undoCount; i++)
+		if      (undoLayer[i] == a) undoLayer[i] = b;
+		else if (undoLayer[i] == b) undoLayer[i] = a;
+	if      (moveFrom == a) moveFrom = b;
+	else if (moveFrom == b) moveFrom = a;
+	setActive(b);
+	projDirty = tlPending = true;
+	return true;
+}
+
 
 // ------------------------------------------------------------- assar
 //
 // Assar um caminho e achatar as cubicas e rodar o MESMO laco de stamps do
 // pincel raster. O codigo do pincel nao muda; muda so de onde vem os pontos.
 // Em troca, mexe nos globais do pincel e precisa devolve-los como estavam.
+
+// raio em quartos de pixel: suave o bastante, sem remontar a mascara a toa
+static float taperRadius(float width)
+{
+	float r = lrintf(width * 2) / 4.0f;
+	return r < 0.75f ? 0.75f : r > MAX_R ? MAX_R : r;
+}
+
+// O mesmo que segment(), com a espessura indo de wa ate wb.
+static void segmentTaper(float x0, float y0, float x1, float y1, float wa, float wb, float *curR)
+{
+	float dx = x1 - x0, dy = y1 - y0;
+	float len = sqrtf(dx * dx + dy * dy);
+	if (len < 0.0001f) return;
+
+	float t = residual;
+	while (t <= len) {
+		float r = taperRadius(wa + (wb - wa) * t / len);
+		if (r != *curR) buildMaskF(*curR = r);
+		stamp((int)(x0 + dx * (t / len) + 0.5f), (int)(y0 + dy * (t / len) + 0.5f));
+		t += r < 2.0f ? 1.0f : r * 0.5f;
+	}
+	residual = t - len;
+}
 
 static void bakePath(int li, const Path *p)
 {
@@ -660,15 +740,23 @@ static void bakePath(int li, const Path *p)
 	}
 
 	float ax, ay;
+	bool  taper = pathVariable(p);
+	float curR = 0;
 	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
+	if (taper) buildMaskF(curR = taperRadius(nodeWidth(p, 0)));
 	stamp((int)(ax + 0.5f), (int)(ay + 0.5f));
 	for (int s = 0; s < pathSegs(p); s++) {
 		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
+		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
 		int st = bezierSteps(na, nb);
 		for (int k = 1; k <= st; k++) {
 			float bx, by;
 			bezierPoint(na, nb, (float)k / st, &bx, &by);
-			segment(ax, ay, bx, by);
+			if (taper)
+				segmentTaper(ax, ay, bx, by, wa + (wb - wa) * (k - 1) / st,
+				             wa + (wb - wa) * k / st, &curR);
+			else
+				segment(ax, ay, bx, by);
 			ax = bx; ay = by;
 		}
 	}
@@ -744,7 +832,6 @@ enum { GRAB_NONE, GRAB_NODE, GRAB_IN, GRAB_OUT };
 static bool nodeMode;
 static int  nodeIdx, grabbed, hover, hoverIdx;
 static int  nodeCand;       // no ou alca sob a caneta, antes de ela arrastar
-static bool nodeByPen;      // o que esta pego solta junto com a caneta
 static u32 *editBase;       // camada assada SEM o caminho editado, 320x240 justo
 static bool editDirty;
 
@@ -786,7 +873,7 @@ static void editLive(void)
 // pequena, mostrar as alcas de todos seria mais estorvo que ajuda.
 static int nodePick(const Path *p, float cx, float cy, int cur, int *outIdx)
 {
-	float best = 36.0f / (vz * vz);          // 6 px de tela
+	float best = 100.0f / (vz * vz);         // 10 px de tela: so ha a caneta
 	int   kind = GRAB_NONE, idx = -1;
 
 	for (int i = 0; i < p->count; i++) {
@@ -832,9 +919,9 @@ static void nodeCursorTo(const Path *p, int i)
 static void nodeEnter(int at)
 {
 	if (!editBase) return;
-	nodeMode = true; selMode = false; xform = false;
+	nodeMode = true; selMode = false; fromShape = false;
 	nodeIdx = at; grabbed = GRAB_NONE; hover = GRAB_NONE;
-	nodeCursorTo(&layer[active].path[selPath], at);
+	if (at >= 0) nodeCursorTo(&layer[active].path[selPath], at);
 	editBaseBuild();
 }
 
@@ -857,7 +944,8 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
                            float rw, float rh, float sc, float z)
 {
 	// 0.85: o pincel assado tem borda suave, o raio visivel e menor que r
-	float r = p->width * 0.5f * 0.85f;
+	bool  taper = pathVariable(p);
+	float r = pathMaxWidth(p) * 0.5f * 0.85f;
 	float bx0, by0, bx1, by1;
 	pathBBox(p, &bx0, &by0, &bx1, &by1);      // caminho fora da vista nem e achatado
 	if (bx1 < rx - r || bx0 > rx + rw + r || by1 < ry - r || by0 > ry + rh + r) return;
@@ -877,6 +965,7 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 	for (int s = 0; s < pathSegs(p); s++) {
 		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
 		int   st = bezierSteps(na, nb);
+		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
 		float ax, ay;
 		bezierPoint(na, nb, 0.0f, &ax, &ay);
 		for (int k = 1; k <= st; k++) {
@@ -886,9 +975,17 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 			    fmaxf(ay, by) >= ry - r && fminf(ay, by) <= ry + rh + r) {
 				float x0 = ox + (ax - rx) * sc, y0 = oy + (ay - ry) * sc;
 				float x1 = ox + (bx - rx) * sc, y1 = oy + (by - ry) * sc;
-				C2D_DrawLine(x0, y0, c, x1, y1, c, 2.0f * r * sc, z);
-				if (k == 1) C2D_DrawCircleSolid(x0, y0, z, r * sc, c);   // juntas redondas
-				C2D_DrawCircleSolid(x1, y1, z, r * sc, c);
+				float r0 = (wa + (wb - wa) * (k - 1) / st) * 0.5f * 0.85f * sc;
+				float r1 = (wa + (wb - wa) * k / st) * 0.5f * 0.85f * sc;
+				float q[8];
+				if (!taper) {
+					C2D_DrawLine(x0, y0, c, x1, y1, c, 2.0f * r0, z);
+				} else if (taperQuad(x0, y0, r0, x1, y1, r1, q)) {
+					C2D_DrawTriangle(q[0], q[1], c, q[2], q[3], c, q[4], q[5], c, z);
+					C2D_DrawTriangle(q[0], q[1], c, q[4], q[5], c, q[6], q[7], c, z);
+				}
+				if (k == 1) C2D_DrawCircleSolid(x0, y0, z, r0, c);   // juntas redondas
+				C2D_DrawCircleSolid(x1, y1, z, r1, c);
 			}
 			ax = bx; ay = by;
 		}
@@ -1170,7 +1267,7 @@ static void shapeCommit(void)
 		L->path[L->paths++] = p;
 		L->pathsHi = L->paths;
 		bakeLayer(active);
-		selMode = true; xform = false; nodeIdx = -1;
+		selMode = true; fromShape = true; nodeIdx = -1;
 		selPath = L->paths - 1;
 		curX = sx1; curY = sy1;
 	} else {
@@ -1187,11 +1284,11 @@ static void moveEnter(void)
 	int li = active;
 	if (layer[li].kind != LK_VECTOR) {
 		li = NLAYERS - 1;
-		while (li >= 0 && (layer[li].kind != LK_VECTOR || layer[li].locked)) li--;
+		while (li >= 0 && (layer[li].kind != LK_VECTOR || layerShut(li))) li--;
 	}
 	if (li < 0) li = active;
 	if (li != active) { moveFrom = active; setActive(li); }
-	selMode = true; xform = false; dropper = false;
+	selMode = true; fromShape = false; dropper = false;
 	selPath = nodeIdx = -1;
 	hand = false;
 	// o cursor nasce no meio do que esta a vista, para ela nao pular
@@ -1201,7 +1298,7 @@ static void moveEnter(void)
 
 static void moveLeave(void)
 {
-	selMode = false; xform = false;
+	selMode = false; fromShape = false;
 	selPath = -1;
 	if (moveFrom >= 0) { setActive(moveFrom); moveFrom = -1; }
 }
@@ -1279,13 +1376,18 @@ static void panelTypeWidth(void)
 
 static u8 *layersSerialize(size_t *lenOut)
 {
-	size_t len = 1;                 // no fim, quais camadas estao bloqueadas
+	// no fim, o que versoes antigas ignoram: camadas bloqueadas, camadas
+	// ocultas e a espessura por no
+	size_t len = 2;
 	for (int i = 0; i < NLAYERS; i++) {
 		len += 1;
 		if (layer[i].kind == LK_VECTOR) {
 			len += 2;
-			for (int k = 0; k < layer[i].paths; k++)
-				len += 2 + 1 + 4 + 1 + (size_t)layer[i].path[k].count * NODE_BYTES;
+			for (int k = 0; k < layer[i].paths; k++) {
+				const Path *pa = &layer[i].path[k];
+				len += 2 + 1 + 4 + 1 + (size_t)pa->count * NODE_BYTES;
+				len += 1 + (pathVariable(pa) ? (size_t)pa->count * 2 : 0);
+			}
 		} else {
 			len += (size_t)CANVAS_W * CANVAS_H * 4;
 		}
@@ -1321,9 +1423,22 @@ static u8 *layersSerialize(size_t *lenOut)
 			}
 		}
 	}
-	u8 locks = 0;
-	for (int i = 0; i < NLAYERS; i++) locks |= layer[i].locked << i;
+	u8 locks = 0, hidden = 0;
+	for (int i = 0; i < NLAYERS; i++) {
+		locks |= layer[i].locked << i;
+		hidden |= layer[i].hidden << i;
+	}
 	*p++ = locks;
+	*p++ = hidden;
+	for (int i = 0; i < NLAYERS; i++) {
+		if (layer[i].kind != LK_VECTOR) continue;
+		for (int k = 0; k < layer[i].paths; k++) {
+			const Path *pa = &layer[i].path[k];
+			bool var = pathVariable(pa);
+			*p++ = var;
+			for (int j = 0; var && j < pa->count; j++) { p_u16(p, pa->n[j].w); p += 2; }
+		}
+	}
 	*lenOut = len;
 	return raw;
 }
@@ -1368,6 +1483,7 @@ static bool layersDeserialize(const u8 *raw, size_t len)
 					nd[j].ix = (s16)g_u16(p + 4);  nd[j].iy = (s16)g_u16(p + 6);
 					nd[j].ox = (s16)g_u16(p + 8);  nd[j].oy = (s16)g_u16(p + 10);
 					nd[j].smooth = p[12];
+					nd[j].w = 0;
 					p += NODE_BYTES;
 				}
 				lists[i][k].n = nd; lists[i][k].count = nc;
@@ -1383,10 +1499,22 @@ static bool layersDeserialize(const u8 *raw, size_t len)
 		}
 	}
 
+	// o que vem depois e opcional: arquivo antigo acaba antes
+	u8 locks  = p < end ? *p++ : 0;
+	u8 hidden = p < end ? *p++ : 0;
+	for (int i = 0; i < NLAYERS; i++) {
+		for (int k = 0; kinds[i] == LK_VECTOR && k < counts[i] && p < end; k++) {
+			if (!*p++) continue;
+			Path *pa = &lists[i][k];
+			if (end - p < pa->count * 2) { p = end; break; }
+			for (int j = 0; j < pa->count; j++) { pa->n[j].w = g_u16(p); p += 2; }
+		}
+	}
+
 	// daqui para baixo nao pode mais falhar
-	u8 locks = p < end ? *p : 0;       // arquivo antigo nao tem o byte
 	for (int i = 0; i < NLAYERS; i++) {
 		layer[i].locked = locks & (1 << i);
+		layer[i].hidden = hidden & (1 << i);
 		pathsClear(i);
 		layer[i].kind = kinds[i];     // o arquivo manda no tipo da camada
 		if (kinds[i] == LK_VECTOR) {
@@ -1424,6 +1552,41 @@ static bool freeName(char *path, size_t len, const char *ext)
 	return false;
 }
 
+// SVG nao tem traco de largura variavel: o contorno vira forma preenchida, um
+// trapezio por pedaco e um circulo por junta, todos girando no mesmo sentido
+// para a regra "nonzero" somar em vez de furar.
+static void svgDot(FILE *f, float x, float y, float r)
+{
+	fprintf(f, "M %.2f %.2f a %.2f %.2f 0 1 0 %.2f 0 a %.2f %.2f 0 1 0 %.2f 0 Z ",
+	        x - r, y, r, r, 2 * r, r, r, -2 * r);
+}
+
+static void svgTaper(FILE *f, const Path *p)
+{
+	fprintf(f, "<path fill=\"#%06lx\" d=\"", (unsigned long)(p->rgba & 0xFFFFFF));
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
+		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
+		int   st = bezierSteps(a, b);
+		float ax, ay;
+		bezierPoint(a, b, 0.0f, &ax, &ay);
+		if (s == 0) svgDot(f, ax, ay, wa * 0.5f * 0.85f);
+		for (int k = 1; k <= st; k++) {
+			float bx, by;
+			bezierPoint(a, b, (float)k / st, &bx, &by);
+			float r0 = (wa + (wb - wa) * (k - 1) / st) * 0.5f * 0.85f;
+			float r1 = (wa + (wb - wa) * k / st) * 0.5f * 0.85f;
+			float q[8];
+			if (taperQuad(ax, ay, r0, bx, by, r1, q))
+				fprintf(f, "M %.2f %.2f L %.2f %.2f L %.2f %.2f L %.2f %.2f Z ",
+				        q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+			svgDot(f, bx, by, r1);
+			ax = bx; ay = by;
+		}
+	}
+	fprintf(f, "\"/>\n");
+}
+
 // So as camadas vetoriais: a raster e rascunho e nao tem como virar curva.
 static bool exportSVG(void)
 {
@@ -1435,9 +1598,16 @@ static bool exportSVG(void)
 	fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" "
 	           "viewBox=\"0 0 %d %d\">\n", CANVAS_W, CANVAS_H, CANVAS_W, CANVAS_H);
 	for (int i = 0; i < NLAYERS; i++) {
-		if (layer[i].kind != LK_VECTOR) continue;
+		if (layer[i].kind != LK_VECTOR || layer[i].hidden) continue;
 		for (int k = 0; k < layer[i].paths; k++) {
 			const Path *p = &layer[i].path[k];
+			bool taper = pathVariable(p), fill = p->closed && p->filled;
+			double alpha = (255 - (p->rgba >> 24)) / 255.0;
+			if (taper) {
+				// preenchimento e contorno contam uma vez so na transparencia
+				fprintf(f, "<g opacity=\"%.2f\">\n", alpha);
+				if (!fill) { svgTaper(f, p); fprintf(f, "</g>\n"); continue; }
+			}
 			fprintf(f, "<path d=\"M %g %g", p->n[0].x / 8.0, p->n[0].y / 8.0);
 			for (int s = 0; s < pathSegs(p); s++) {
 				const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
@@ -1447,12 +1617,19 @@ static bool exportSVG(void)
 				        b->x / 8.0, b->y / 8.0);
 			}
 			if (p->closed) fprintf(f, " Z");
+			if (taper) {
+				fprintf(f, "\" fill-rule=\"evenodd\" fill=\"#%06lx\"/>\n",
+				        (unsigned long)(p->rgba & 0xFFFFFF));
+				svgTaper(f, p);
+				fprintf(f, "</g>\n");
+				continue;
+			}
 			fprintf(f, "\" stroke=\"#%06lx\" stroke-width=\"%g\" stroke-linecap=\"round\" "
 			           "stroke-linejoin=\"round\" fill-rule=\"evenodd\" fill=",
 			        (unsigned long)(p->rgba & 0xFFFFFF), p->width * 0.85);
-			if (p->closed && p->filled) fprintf(f, "\"#%06lx\"", (unsigned long)(p->rgba & 0xFFFFFF));
-			else                        fprintf(f, "\"none\"");
-			if (p->rgba >> 24) fprintf(f, " opacity=\"%.2f\"", (255 - (p->rgba >> 24)) / 255.0);
+			if (fill) fprintf(f, "\"#%06lx\"", (unsigned long)(p->rgba & 0xFFFFFF));
+			else      fprintf(f, "\"none\"");
+			if (p->rgba >> 24) fprintf(f, " opacity=\"%.2f\"", alpha);
 			fprintf(f, "/>\n");
 		}
 	}
@@ -1467,6 +1644,7 @@ static u32 pickColor(int x, int y)
 {
 	u32 r = 255, g = 255, b = 255;
 	for (int i = 0; i < NLAYERS; i++) {
+		if (layer[i].hidden) continue;
 		u32 s = layer[i].px[y * TEX_W + x], a = s & 0xFF, ia = 255 - a;
 		r = ((s >> 24) * a + r * ia) / 255;
 		g = (((s >> 16) & 0xFF) * a + g * ia) / 255;
@@ -1483,7 +1661,7 @@ static void flatten(u8 *flat)
 			for (int i = 0; i < NLAYERS; i++) {
 				u32 s  = layer[i].px[y * TEX_W + x];
 				u32 sa = s & 0xFF;
-				if (!sa) continue;
+				if (!sa || layer[i].hidden) continue;
 				u32 ia = 255 - sa;
 				r = (((s >> 24) & 0xFF) * sa + r * ia) / 255;
 				g = (((s >> 16) & 0xFF) * sa + g * ia) / 255;
@@ -1540,11 +1718,8 @@ static void smoothSet(int n)
 }
 
 // ------------------------------------------------------------- menu
-enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_LOCK, MI_SMOOTH, MI_CONFIG, MI_HOME, MI_N };
-#define MI_Y    12
-#define MI_STEP 28
+
 static bool menuOpen;
-static int  menuSel;
 
 static bool layerEmpty(int li)
 {
@@ -1559,7 +1734,7 @@ static bool layerEmpty(int li)
 // uma entrada de um tipo aplicada na camada de outro apagaria o desenho.
 static bool layerToggleKind(void)
 {
-	if (layer[active].locked || !layerEmpty(active)) return false;
+	if (layerShut(active) || !layerEmpty(active)) return false;
 	for (int i = 0; i < undoCount; i++) undoRelease(i);
 	undoCount = undoPos = 0;
 	pathsClear(active);
@@ -1574,89 +1749,20 @@ static void layerToggleLock(void)
 	projDirty = true;
 }
 
-static void menuDraw(C2D_TextBuf buf)
-{
-	char lock[32];
-	snprintf(lock, sizeof lock, "%s camada %d", layer[active].locked ? "Liberar" : "Bloquear", active + 1);
-	static const char *smooth[SMOOTH_N] = {
-		"Suaviza\xC3\xA7\xC3\xA3o: n\xC3\xA3o", "Suaviza\xC3\xA7\xC3\xA3o: leve",
-		"Suaviza\xC3\xA7\xC3\xA3o: m\xC3\xA9" "dia", "Suaviza\xC3\xA7\xC3\xA3o: forte" };
-	const char *item[MI_N] = {
-		"Salvar projeto", "Exportar PNG", "Exportar SVG",
-		layer[active].kind == LK_VECTOR ? "Camada: vetor" : "Camada: raster",
-		lock, smooth[smoothing], "Atalhos", "Voltar ao inicio" };
-	C2D_DrawRectSolid(0, 0, 0.95f, CANVAS_W, CANVAS_H, UI_SCRIM);
-	uiRound(52, MI_Y - 6, 216, MI_N * MI_STEP + 8, 12, UI_SURF, 0.955f);
-	for (int i = 0; i < MI_N; i++) {
-		float y = MI_Y + i * (float)MI_STEP;
-		bool  on = i == menuSel;
-		C2D_Text t;
-		C2D_TextParse(&t, buf, item[i]);
-		uiRound(60, y, 200, MI_STEP - 4, 8, on ? UI_TEXT : UI_SURF2, 0.96f);
-		C2D_DrawText(&t, C2D_WithColor, 72, y + 4, 0.97f, 0.5f, 0.5f, on ? UI_BG : UI_TEXT);
-	}
-}
-
-static void configShow(void);       // em config.h, que precisa de home.h antes
-
 #include "home.h"
 #include "elementos.h"
-#include "config.h"
+#include "menu.h"
 
-// Abas das ferramentas e, acima delas, a legenda da aba e do modo atual.
-static void drawBar(C2D_TextBuf buf, bool menu, bool pick)
+// Tela de cima: as quatro ferramentas e, acima delas, o botao do menu.
+static void drawBar(C2D_TextBuf buf)
 {
-#define UNDO_ H1(ATL_UNDO, IC_UNDO), H1(ATL_REDO, IC_REDO), HF("O|", IC_ZOOM)
-	static const HintDef pen_[] = { UNDO_, H2(ATL_BIG, ATL_SMALL, IC_SIZE), H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS),
-		H1(ATL_PEN, IC_DROPPER), H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
-	static const HintDef erase_[] = { UNDO_, H2(ATL_BIG, ATL_SMALL, IC_SIZE), H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS),
-		H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
-	static const HintDef shape_[] = { UNDO_, H1(ATL_HOLD, IC_LOCK), H2(ATL_BIG, ATL_SMALL, IC_WIDTH),
-		H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS), H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
-	static const HintDef elem_[] = { HF("|", IC_PREVNEXT), H1(ATL_MARK, IC_CHECK), H1(ATL_GROUP, IC_GROUP),
-		H1(ATL_UNGROUP, IC_UNGROUP), H2(ATL_BELOW, ATL_ABOVE, IC_ORDER), H1(ATL_LOCK, IC_LOCK),
-		H1(ATL_DEL, IC_TRASH), H1(ATL_BACK, IC_BACK) };
-	static const HintDef win_[] = { HF("=", IC_PREVNEXT), HF("|", IC_FILL), HF("A", IC_CHECK), HF("B", IC_BACK) };
-	static const HintDef sel_[] = { UNDO_, H1(ATL_ELEMS, IC_LIST), H2(ATL_THIN, ATL_THICK, IC_WIDTH),
-		H1(ATL_PANEL, IC_PALETTE), H1(ATL_DEL, IC_TRASH), H1(ATL_NODES, IC_NODES), H1(ATL_XFORM, IC_ROTATE) };
-	static const HintDef xf_[] = { HF("=", IC_ROTATE), HF("|", IC_ZOOM), H2(ATL_BELOW, ATL_ABOVE, IC_ORDER),
-		H1(ATL_FILL, IC_FILL), H1(ATL_XFORM, IC_CHECK) };
-	static const HintDef node_[] = { UNDO_, H2(ATL_NPREV, ATL_NNEXT, IC_PREVNEXT), H1(ATL_GRAB, IC_GRAB),
-		H1(ATL_CURVE, IC_CURVE), H1(ATL_DEL, IC_TRASH), H1(ATL_INSERT, IC_PLUS), H1(ATL_CLOSE, IC_LOOP),
-		H1(ATL_BACK, IC_BACK) };
-	static const HintDef menu_[] = { HF("|", IC_PAN), HF("A", IC_CHECK), HF("B", IC_BACK) };
-	static const HintDef pick_[] = { H1(ATL_PANEL, IC_CHECK) };
-#define L_(a) bindLegend(buf, a, sizeof a / sizeof a[0], UI_HINT_Y, UI_HINT_H)
-	if      (menu)     L_(menu_);
-	else if (pick)     L_(pick_);
-	else if (shapeWin) L_(win_);
-	else if (elemOpen) L_(elem_);
-	else if (nodeMode) L_(node_);
-	else if (selMode)  { if (xform) L_(xf_); else L_(sel_); }
-	else if (tool)     L_(shape_);
-	else if (eraser)   L_(erase_);
-	else               L_(pen_);
-#undef L_
-#undef UNDO_
-
-	int drawTab = tool ? TAB_SHAPES : eraser ? TAB_ERASE : TAB_PEN;
-	int tab = (selMode || nodeMode) ? TAB_MOVE : shapeWin ? TAB_SHAPES : drawTab;
-	const char *key[TAB_N] = { NULL };
-	char name[TAB_N][12];
-	if (!menu && !pick && !shapeWin && !nodeMode && !elemOpen) {
-		int act[TAB_N] = { ATL_MOVE, -1, -1, -1 };
-		if (selMode) {
-			act[drawTab] = ATL_BACK;      // sair do mover volta para onde estava
-		} else {
-			act[TAB_PEN] = ATL_PEN; act[TAB_ERASE] = ATL_ERASE; act[TAB_SHAPES] = ATL_SHAPES;
-		}
-		for (int i = 0; i < TAB_N; i++) {
-			if (act[i] < 0) continue;
-			bindLabel(act[i], name[i], sizeof name[i]);
-			if (name[i][0]) key[i] = name[i];
-		}
-	}
-	uiTabs(buf, tab, key);
+	static const char *const key[TAB_N] = { "Y", "X", "B", "A" };
+	C2D_DrawRectSolid(0, UI_HINT_Y, 0.6f, 400, UI_HINT_H, UI_BG);
+	float x = 4 + uiKey(buf, "L", 4, UI_HINT_Y + 3, 0.65f, UI_SURF2, UI_TEXT, true);
+	C2D_Text t;
+	uiTextW(buf, &t, "menu", 0.45f);
+	uiText(&t, x + 5, UI_HINT_Y + 3, 0.7f, 0.45f, UI_MUTED);
+	uiTabs(buf, shapeWin ? TAB_SHAPES : curTool(), key);
 }
 
 // ---------------------------------------------------------------- main
@@ -1710,7 +1816,6 @@ int main(void)
 	projDirty = false;        // os autotestes mexem no desfazer, nao no desenho
 	busyRT = bot;             // daqui em diante o trabalho demorado mostra spinner
 	smoothLoad();
-	bindLoad();
 
 	if (!healthy)
 		for (int y = 0; y < CANVAS_H; y++)
@@ -1718,12 +1823,9 @@ int main(void)
 				layer[0].px[y * TEX_W + x] = RGBA8(255, 0, 0, 255);
 
 	// comeca na tela inicial (se um autoteste falhar, vai direto ao vermelho)
-	bool atHome = healthy, zoomUsed = false;
+	bool atHome = healthy;
 	int  still = 0;                       // quadros sem nada mudar embaixo
 	float seen[5] = { 0, 0, 0, 0, 1 };
-	bool  panning = false;                 // L + caneta arrastando a vista
-	int   panX = 0, panY = 0;
-	float lastCurX = -1, lastCurY = -1;
 	if (atHome) filesRefresh(NULL);
 
 	C2D_TextBuf textBuf = C2D_TextBufNew(1024);
@@ -1735,100 +1837,42 @@ int main(void)
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
 
-		if (configOpen) {
-			configInput(kDown, kHeld, kUp);
-			kDown = kHeld = kUp = 0;
-			pen = 3;                       // o toque que fechou a tela nao desenha
-		} else if (atHome) {
+		if (atHome) {
 			bool open = false;
 			if (!homeInput(kDown, &open)) break;
-			if (open) { atHome = false; pen = 3; idleFrames = 0; }
+			if (open) { atHome = false; pen = 3; idleFrames = 0; swallow = true; }
 			kDown = kHeld = kUp = 0;       // nada vaza para o editor
 		}
+		// o toque que uma janela ou botao consumiu nao chega ao canvas
+		if (swallow) {
+			if (!(hidKeysHeld() & KEY_TOUCH)) swallow = false;
+			kDown &= ~KEY_TOUCH; kHeld &= ~KEY_TOUCH; kUp &= ~KEY_TOUCH;
+		}
+		int modal = menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : 0;
 
-		// um botao apertado numa janela e solto depois nao conta como toque curto
-		if (atHome || configOpen || menuOpen || picker || shapeWin) rUsed = zoomUsed = true;
-		// L tambem e modificador do zoom: a acao dele so dispara ao soltar
-		if (!atHome && !configOpen && !menuOpen && !picker && !shapeWin) {
-			int step = ((kDown & KEY_ZR) && !bindUses(KEY_ZR) ? 1 : 0) -
-			           ((kDown & KEY_ZL) && !bindUses(KEY_ZL) ? 1 : 0);
-			if (kDown & KEY_L) zoomUsed = false;
-			u32 chord = 0;                       // botoes apertados com o L seguro
-			if (kHeld & KEY_L) {
-				chord = kDown & BINDABLE & ~KEY_L;
-				if (chord) zoomUsed = true;
-				kDown &= ~BINDABLE;
-			} else if ((kUp & KEY_L) && !zoomUsed) {
-				kDown |= KEY_L;
-			}
-			int undoReq = bindFired(ATL_UNDO, kDown, chord) ? -1 : bindFired(ATL_REDO, kDown, chord) ? 1 : 0;
-			if (bindFired(ATL_ZIN, kDown, chord))  step = 1;
-			if (bindFired(ATL_ZOUT, kDown, chord)) step = -1;
-			if (bindFired(ATL_ELEMS, kDown, chord) && healthy && !elemOpen &&
-			    pen != 2 && pen != 4 && !drag && !panning) {
-				elemShow();
-				pen = 3;
-			}
-			// o que ja foi usado aqui nao chega ao modo (nem a lista recem-aberta)
-			for (int a = ATL_UNDO; a <= ATL_ELEMS; a++) {
-				if (atalho[a].l) chord &= ~atalho[a].keys;
-				else           kDown &= ~atalho[a].keys;
-			}
-			if (!panning && !elemOpen && (kHeld & KEY_L) && (kDown & KEY_TOUCH) && pen != 2 && pen != 4 && !drag) {
-				touchPosition t;
-				hidTouchRead(&t);
-				panning = true;
-				panX = t.px; panY = t.py;
-			}
-			if (panning) {
-				if (kHeld & KEY_TOUCH) {
-					touchPosition t;
-					hidTouchRead(&t);
-					vx -= (t.px - panX) / vz;
-					vy -= (t.py - panY) / vz;
-					panX = t.px; panY = t.py;
-				} else {
-					panning = false;
-				}
-				kDown &= ~KEY_TOUCH; kHeld &= ~KEY_TOUCH; kUp &= ~KEY_TOUCH;
-				zoomUsed = true;                // soltar o L nao desfaz
-			}
-			// o botao de travar, segurado, nao dispara; um toque curto dispara
-			u32 lockKey = atalho[ATL_HOLD].keys;
-			if (lockKey && ((tool && !selMode && !nodeMode) || (selMode && !xform))) {
-				if (kDown & lockKey) rUsed = false;
-				if (kHeld & lockKey) kDown &= ~lockKey;
-				else if ((kUp & lockKey) && !rUsed) kDown |= lockKey;
-			}
-			kDown = bindMap(elemOpen ? CX_LIST : nodeMode ? CX_NODE :
-			                selMode ? (xform ? CX_XFORM : CX_MOVE) : CX_DRAW, kDown, chord);
-			if (undoReq && healthy && pen != 2 && pen != 4 && !drag && !panning) {
-				grabbed = GRAB_NONE;
-				if (undoReq < 0) undoDo();
-				else             undoRedo();
-				// a edicao em curso tem que enxergar o resultado
-				Layer *L = &layer[active];
-				bool lost = selPath >= L->paths ||
-				            (selPath >= 0 && (L->locked || L->path[selPath].locked));
-				if (nodeMode && selPath >= 0 && !lost) {
-					if (nodeIdx >= L->path[selPath].count) nodeIdx = L->path[selPath].count - 1;
-					editBaseBuild();
-				} else if (nodeMode) {
-					nodeMode = false; selMode = true; selPath = -1; nodeIdx = -1;
-					bakeLayer(active);
-				} else if (selMode && lost) {
-					selPath = -1;
-				}
-				if (elemOpen) elemRebuild(-1);
-			}
-			// zoom: Circle Pad continuo; L + D-pad e ZL/ZR em passos de 2x
-			circlePosition pad;
-			hidCircleRead(&pad);
+		// L e Y/X/B/A valem em todo o editor, menos no meio de um traco
+		if (!atHome && healthy && pen != 1 && pen != 2 && pen != 4 && !drag && !grabbed) {
+			if (kDown & KEY_L) {
+				if (menuOpen) menuOpen = false;
+				else          menuShow();
+			} else if (kDown & KEY_Y) setTool(TAB_MOVE);
+			else if (kDown & KEY_X)   setTool(TAB_PEN);
+			else if (kDown & KEY_B)   setTool(TAB_ERASE);
+			else if (kDown & KEY_A)   setTool(TAB_SHAPES);
+		}
+
+		// Circle Pad: cima/baixo e zoom; para os lados, a espessura do no
+		circlePosition pad = { 0, 0 };
+		if (!atHome) hidCircleRead(&pad);
+		int padX = abs(pad.dx), padY = abs(pad.dy);
+		if (nodeMode && !menuOpen && !picker && !grabbed && nodeIdx >= 0 &&
+		    selPath >= 0 && selPath < layer[active].paths && padX > 40 && (padHeld || padX > padY))
+			nodeWidthPad(pad.dx);
+		else
+			padHeld = 0;
+		if (!atHome && !elemOpen) {
 			float nz = vz;
-			if (elemOpen) step = pad.dy = 0;          // a lista nao mexe na vista
-			if (step > 0)      nz = fminf(vz * 2, 8);
-			else if (step < 0) nz = fmaxf(vz / 2, 1);
-			else if (pad.dy > 30 || pad.dy < -30) {
+			if (padY > 30 && !padHeld) {
 				// no curso todo, dobra em cerca de meio segundo
 				nz = fminf(fmaxf(vz * powf(2.0f, pad.dy / 4500.0f), 1), 8);
 				if (pad.dy < 0 && nz < 1.03f) nz = 1;
@@ -1844,23 +1888,13 @@ int main(void)
 				vz = nz;
 			}
 			// afastar ate o fim devolve o papel inteiro, no lugar
-			if (nz <= 1 && (step < 0 || pad.dy < -30)) vx = vy = 0;
-			// a vista segue o cursor movido por botao; o toque nao a arrasta
-			if ((selMode || nodeMode) && !((kHeld | kUp) & KEY_TOUCH) && !panning &&
-			    (curX != lastCurX || curY != lastCurY)) {
-				float mx = 24 / vz, my = 24 / vz;
-				if (curX < vx + mx) vx = curX - mx;
-				if (curY < vy + my) vy = curY - my;
-				if (curX > vx + CANVAS_W / vz - mx) vx = curX - CANVAS_W / vz + mx;
-				if (curY > vy + CANVAS_H / vz - my) vy = curY - CANVAS_H / vz + my;
-			}
-			lastCurX = curX; lastCurY = curY;
+			if (nz <= 1 && pad.dy < -30 && !padHeld) vx = vy = 0;
 			viewClamp();
 		}
 
-		// botoes crus: os atalhos com L saem de kDown, e quem esta voltando no
-		// historico nao esta parado (o autosave travaria no meio)
-		if (hidKeysDown() || (hidKeysHeld() & (KEY_TOUCH | KEY_L))) idleFrames = 0; else idleFrames++;
+		// quem esta usando botao, caneta ou pad nao esta parado
+		if (hidKeysDown() || (hidKeysHeld() & KEY_TOUCH) || padY > 30 || padHeld) idleFrames = 0;
+		else idleFrames++;
 		if (healthy && !atHome && projDirty && pen != 2 && idleFrames > 120) {
 			// so avisa que esta gravando quando o ultimo salvamento demorou
 			static u64 saveCost;
@@ -1871,60 +1905,35 @@ int main(void)
 			flashFrames = 60;
 		}
 
+		touchPosition tp = { 0, 0 };
+		if (kDown & KEY_TOUCH) hidTouchRead(&tp);
+
 		if (elemOpen) {
 			elemInput(kDown);
 			pen = 3;                      // o toque na lista nao desenha
 		} else if (menuOpen) {
-			int pick = -1;
-			if (kDown & KEY_DUP)   menuSel = (menuSel + MI_N - 1) % MI_N;
-			if (kDown & KEY_DDOWN) menuSel = (menuSel + 1) % MI_N;
-			if (kDown & KEY_A)     pick = menuSel;
-			if ((kDown & (KEY_B | KEY_START)) ||
-			    bindNow(ATL_MENU, kDown & ~(KEY_A | DPAD), kHeld)) menuOpen = false;
-			if (kDown & KEY_TOUCH) {
-				touchPosition t;
-				hidTouchRead(&t);
-				if (t.px >= 60 && t.px < 260 && t.py >= MI_Y && t.py < MI_Y + MI_N * MI_STEP)
-					pick = menuSel = (t.py - MI_Y) / MI_STEP;
-				else
-					menuOpen = false;
-			}
-			// a suavizacao gira no proprio item, sem fechar o menu
-			if (menuSel == MI_SMOOTH && (kDown & KEY_DLEFT))  smoothSet(smoothing - 1);
-			if (menuSel == MI_SMOOTH && (kDown & KEY_DRIGHT)) smoothSet(smoothing + 1);
-			if (pick == MI_SMOOTH) {
-				smoothSet(smoothing + 1);
-			} else if (pick == MI_LOCK) {
-				layerToggleLock();
-				menuOpen = false;
-			} else if (pick == MI_CONFIG) {
-				menuOpen = false;
-				configShow();
-			} else if (pick == MI_HOME) {
-				if (projDirty && !projDoSave()) { flashOk = false; flashFrames = 90; menuOpen = false; }
-				else { atHome = true; menuOpen = false; filesRefresh(curName); }
-			} else if (pick >= 0) {
-				if (pick != MI_KIND) busyDraw();       // gravar no cartao demora
-				flashOk = pick == MI_SAVE ? projDoSave() : pick == MI_PNG ? exportPNG()
-				        : pick == MI_SVG ? exportSVG() : layerToggleKind();
-				flashFrames = 90;
-				menuOpen = false;
-			}
+			if (menuInput(kDown, kHeld)) { atHome = true; filesRefresh(curName); }
 			pen = 3;                      // o toque que fechou o menu nao desenha
 		} else if (picker) {
-			if ((kDown & KEY_SELECT) || bindNow(ATL_PANEL, kDown, kHeld)) picker = false;
 			if (kHeld & KEY_TOUCH) {
 				touchPosition t;
 				hidTouchRead(&t);
 				bool inside = t.px >= PK_X && t.px < PK_X + PK_W &&
 				              t.py >= PK_Y && t.py < PK_Y + PK_H;
 				if (!inside) {
-					if (kDown & KEY_TOUCH) picker = false;   // tocar fora fecha
+					if (kDown & KEY_TOUCH) {          // tocar fora fecha
+						picker = false;
+						menuOpen = pickBack;          // e volta para o menu
+					}
 				} else {
 					int r = brushR;
 					int wants = pickerTouch(t.px, t.py, &colH, &colS, &colV, &opacity, &r);
 					if (wants == PICK_DROPPER) {
-						if (!selMode) { picker = false; dropper = true; }
+						if (pickSel < 0) {
+							picker = false;
+							if (curTool() == TAB_MOVE) setTool(TAB_PEN);
+							dropper = true;
+						}
 					} else if (wants == PICK_TYPE) {
 						if (kDown & KEY_TOUCH) panelTypeWidth();
 					} else {
@@ -1938,150 +1947,87 @@ int main(void)
 				}
 			}
 			if (pickSel >= 0) {
-				panelApplySel();                 // ao vivo, enquanto arrasta
+				panelApplySel();
 				if (!picker) panelCloseSel();
 			}
+			pen = 3;
 		} else if (shapeWin) {
-			int pick = -1;
-			if (kDown & KEY_DLEFT)  shapeSel = shapeSel > SH_RECT ? shapeSel - 1 : SH_LINE;
-			if (kDown & KEY_DRIGHT) shapeSel = shapeSel < SH_LINE ? shapeSel + 1 : SH_RECT;
-			if (kDown & (KEY_DUP | KEY_DDOWN)) shapeFilled = !shapeFilled;
-			if (kDown & KEY_A) pick = shapeSel;
-			if (kDown & KEY_B) shapeWin = false;         // fecha sem trocar de aba
 			if (kDown & KEY_TOUCH) {
-				touchPosition t;
-				hidTouchRead(&t);
-				int hit = shapeWinHit(t.px, t.py);
+				int hit = shapeWinHit(tp.px, tp.py);
 				if      (hit == SHW_OUTSIDE) shapeWin = false;
 				else if (hit == SHW_OUTLINE) shapeFilled = false;
 				else if (hit == SHW_FILLED)  shapeFilled = true;
-				else if (hit != SHW_NONE)    pick = hit;
+				else if (hit != SHW_NONE)  { tool = hit; eraser = false; shapeWin = false; }
 			}
-			if (pick >= 0) { tool = pick; eraser = false; shapeWin = false; }
 			pen = 3;                      // o toque na janela nao desenha
+		} else if ((kDown & KEY_TOUCH) && tp.py >= SB_Y && barShown()) {
+			barPress(tp.px);
+			swallow = true;
 		} else if (nodeMode) {
 			Layer *L = &layer[active];
 			Path  *p = (selPath >= 0 && selPath < L->paths) ? &L->path[selPath] : NULL;
 			if (!p) {
 				nodeMode = false; selMode = true;
 			} else {
-				if (kDown & KEY_B) {
-					if (grabbed) grabbed = GRAB_NONE;
-					else { nodeMode = false; selMode = true; nodeIdx = -1; bakeLayer(active); }
-				}
-				// L/R andam pela sequencia de nos: e o que dispensa mirar
-				if ((kDown & KEY_L) && nodeIdx > 0)              { nodeIdx--; nodeCursorTo(p, nodeIdx); grabbed = GRAB_NONE; }
-				if ((kDown & KEY_R) && nodeIdx < p->count - 1)   { nodeIdx++; nodeCursorTo(p, nodeIdx); grabbed = GRAB_NONE; }
-
-				if (kDown & KEY_DLEFT)  curX -= 1.0f / vz;
-				if (kDown & KEY_DRIGHT) curX += 1.0f / vz;
-				if (kDown & KEY_DUP)    curY -= 1.0f / vz;
-				if (kDown & KEY_DDOWN)  curY += 1.0f / vz;
 				// caneta: tocar escolhe o no ou a alca; arrastar leva; soltar larga
 				if (!(kHeld & KEY_TOUCH)) {
-					if (nodeByPen) grabbed = GRAB_NONE;
-					nodeByPen = hand = false; nodeCand = GRAB_NONE;
+					grabbed = nodeCand = GRAB_NONE;
+					hand = false;
 				} else {
 					touchPosition t;
 					hidTouchRead(&t);
 					float tx = vx + t.px / vz, ty = vy + t.py / vz;
 					if (kDown & KEY_TOUCH) {
 						curX = dragX = tx; curY = dragY = ty;
-						if (!grabbed) {
-							int i;
-							nodeCand = nodePick(p, tx, ty, nodeIdx, &i);
-							if (nodeCand) nodeIdx = i;
-						}
-						hand = !grabbed && !nodeCand;      // fora de no e alca
+						int i;
+						nodeCand = nodePick(p, tx, ty, nodeIdx, &i);
+						if (nodeCand) nodeIdx = i;
+						hand = !nodeCand;              // fora de no e alca
 						handMoved = false;
 						handX = t.px; handY = t.py;
 					} else if (!grabbed && nodeCand) {
 						float dx = tx - dragX, dy = ty - dragY;
-						if (dx * dx + dy * dy >= 9.0f / (vz * vz)) {      // um toque nao desloca
-							undoPushNodes(selPath);
+						if (dx * dx + dy * dy >= 9.0f / (vz * vz) &&      // um toque nao desloca
+						    undoPushNodes(selPath))
 							grabbed = nodeCand;
-							nodeByPen = true;
-						}
 					}
-					if (grabbed) { curX = tx; curY = ty; }
-					else if (hand) handDrag(t.px, t.py);
-				}
-				// um botao no meio do toque cancela o arraste que viria
-				if (kDown & (KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R | KEY_SELECT | KEY_START))
-					nodeCand = GRAB_NONE;
-				if (curX < 0) curX = 0;
-				if (curY < 0) curY = 0;
-				if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
-				if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
-
-				// editar a forma: Y canto/suave, X apaga, Select insere, Start abre/fecha
-				if (!grabbed && (kDown & (KEY_Y | KEY_X | KEY_SELECT | KEY_START))) {
-					if (nodeIdx < 0) nodeIdx = 0;
-					float t = 0.5f;
-					int   s = pathNearest(p, curX, curY, &t);
-					// parado sobre um no (o normal depois de L/R): insere no meio do segmento seguinte
-					float ndx = curX - (float)p->n[nodeIdx].x / SUB, ndy = curY - (float)p->n[nodeIdx].y / SUB;
-					if (ndx * ndx + ndy * ndy < 9.0f / (vz * vz)) {
-						s = nodeIdx < pathSegs(p) ? nodeIdx : pathSegs(p) - 1;
-						t = 0.5f;
-					}
-					bool can = (kDown & KEY_Y) ||
-					           ((kDown & KEY_X) && p->count > 2) ||
-					           ((kDown & KEY_SELECT) && s >= 0 && p->count < NODE_MAX) ||
-					           ((kDown & KEY_START) && p->count > 2);
-					if (can) {
-						undoPushNodes(selPath);
-						if (kDown & KEY_Y)      pathToggleSmooth(p, nodeIdx);
-						else if (kDown & KEY_X) {
-							pathDelete(p, nodeIdx);
-							if (nodeIdx >= p->count) nodeIdx = p->count - 1;
-							nodeCursorTo(p, nodeIdx);
-						} else if (kDown & KEY_SELECT) {
-							if (pathSplit(p, s, t)) { nodeIdx = s + 1; nodeCursorTo(p, nodeIdx); }
-						} else p->closed = !p->closed;
-						editDirty = true;
-					}
-				}
-
-				hover = nodePick(p, curX, curY, nodeIdx, &hoverIdx);
-
-				if (kDown & KEY_A) {
 					if (grabbed) {
-						grabbed = GRAB_NONE;
-					} else if (hover) {
-						undoPushNodes(selPath);   // copia antes de mexer
-						grabbed = hover;
-						nodeIdx = hoverIdx;
+						curX = fminf(fmaxf(tx, 0), CANVAS_W - 1);
+						curY = fminf(fmaxf(ty, 0), CANVAS_H - 1);
+						nodeMoveTo(p, nodeIdx, grabbed, curX, curY);
+						editDirty = true;
+					} else if (hand) {
+						handDrag(t.px, t.py);
 					}
 				}
-				if (grabbed) {
-					nodeMoveTo(p, nodeIdx, grabbed, curX, curY);
-					editDirty = true;
-				}
+				hover = grabbed; hoverIdx = nodeIdx;
 			}
 		} else if (selMode) {
-			// Y/B sai. Start liga a transformacao (D-pad gira/escala, L/R
-			// reordena); sem ela o D-pad empurra e L/R mudam a espessura.
 			Layer *L = &layer[active];
-			if (!drag && (kDown & (KEY_Y | KEY_B))) moveLeave();
-			if (kDown & KEY_START) xform = !xform;
-
 			touchPosition t = { 0, 0 };
 			if (kHeld & KEY_TOUCH) hidTouchRead(&t);
 			float tx = vx + t.px / vz, ty = vy + t.py / vz;
 			if (kDown & KEY_TOUCH) { curX = tx; curY = ty; dragX = tx; dragY = ty; }
-			if (curX < 0) curX = 0;
-			if (curY < 0) curY = 0;
-			if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
-			if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
+			curX = fminf(fmaxf(curX, 0), CANVAS_W - 1);
+			curY = fminf(fmaxf(curY, 0), CANVAS_H - 1);
+			if (selPath >= L->paths) selPath = -1;
 
-			// alcas da caixa: puxar redimensiona a partir do lado oposto
-			if ((kDown & KEY_TOUCH) && selPath >= 0 && selPath < L->paths) {
-				float b[4];
+			// alcas: a bolinha gira; as da caixa redimensionam pelo lado oposto
+			if (kDown & KEY_TOUCH) {
+				rz = -1; rot = rzMoved = false;
+			}
+			if ((kDown & KEY_TOUCH) && selPath >= 0) {
+				float b[4], hx, hy;
 				unitBBox(L, selPath, b);
+				rotHandle(b, &hx, &hy);
+				if ((t.px - hx) * (t.px - hx) + (t.py - hy) * (t.py - hy) <= 100) {
+					rot = true;
+					rotC[0] = (b[0] + b[2]) / 2; rotC[1] = (b[1] + b[3]) / 2;
+					rotA0 = atan2f(ty - rotC[1], tx - rotC[0]);
+					rzStart[0] = tx; rzStart[1] = ty;
+				}
 				float best = 81.0f / (vz * vz);             // 9 px de tela
-				rz = -1; rzMoved = false;
-				for (int i = 0; i < 8; i++) {
+				for (int i = 0; i < 8 && !rot; i++) {
 					// num traco quase reto a alca do meio nao faria nada e
 					// roubaria o arraste de quem pega pelo meio
 					if ((HX[i] == .5f && b[3] - b[1] < 8) || (HY[i] == .5f && b[2] - b[0] < 8)) continue;
@@ -2093,22 +2039,29 @@ int main(void)
 					rzStart[0] = tx; rzStart[1] = ty;
 				}
 			}
-			if (!(kHeld & KEY_TOUCH)) rz = -1;
-			if (rz >= 0 && !(kDown & KEY_TOUCH) && selPath >= 0 && editBase) {
+			if (!(kHeld & KEY_TOUCH)) { rz = -1; rot = false; }
+			if ((rz >= 0 || rot) && !(kDown & KEY_TOUCH) && selPath >= 0 && editBase) {
 				float mx = tx - rzStart[0], my = ty - rzStart[1];
 				if (!rzMoved && mx * mx + my * my >= 4.0f / (vz * vz) && unitUndoPush(selPath)) {
 					editBaseBuild();
 					rzMoved = drag = true;
 				}
-				if (rzMoved) {
+				if (rzMoved && rot) {
+					float a = atan2f(ty - rotC[1], tx - rotC[0]) - rotA0;
+					for (int i = 0; i < L->paths; i++) {
+						if (!inUnit(L, i, selPath)) continue;
+						memcpy(L->path[i].n, undoOrig(i), sizeof(Node) * L->path[i].count);
+						pathTransformAbout(&L->path[i], rotC[0], rotC[1], a, 1.0f);
+					}
+					editDirty = true;
+				} else if (rzMoved) {
 					float w = rzBox[2] - rzBox[0], h = rzBox[3] - rzBox[1];
 					float ax = rzBox[0] + w * (1 - HX[rz]), ay = rzBox[1] + h * (1 - HY[rz]);
 					float kx = (HX[rz] != .5f && w >= 1) ? (rzBox[0] + w * HX[rz] + mx - ax) / (rzBox[0] + w * HX[rz] - ax) : 1;
 					float ky = (HY[rz] != .5f && h >= 1) ? (rzBox[1] + h * HY[rz] + my - ay) / (rzBox[1] + h * HY[rz] - ay) : 1;
-					if (kHeld & atalho[ATL_HOLD].keys) {           // mantem a proporcao
+					if (kHeld & KEY_R) {                           // mantem a proporcao
 						float k = HX[rz] == .5f ? ky : HY[rz] == .5f ? kx : fabsf(kx) > fabsf(ky) ? kx : ky;
 						kx = ky = k;
-						rUsed = true;
 					}
 					if (fabsf(kx * w) < 2 && w >= 1) kx = 2 / w;   // nao colapsa
 					if (fabsf(ky * h) < 2 && h >= 1) ky = 2 / h;
@@ -2125,23 +2078,25 @@ int main(void)
 			// selecionado: arrastar move, soltar sem arrastar edita o traco.
 			// Em qualquer outro lugar: arrastar anda pela vista, soltar sem
 			// arrastar escolhe o que estava embaixo (ou nada).
-			if (selPath >= L->paths) selPath = -1;
 			if (kDown & KEY_TOUCH) {
-				int  hit = pathPick(L->path, L->locked ? 0 : L->paths, tx, ty, 4.0f / vz);
+				int  hit = pathPick(L->path, layerShut(active) ? 0 : L->paths, tx, ty, 4.0f / vz);
 				bool onSel = hit >= 0 && selPath >= 0 && inUnit(L, hit, selPath);
-				retap = onSel ? hit : -1;
-				armed = selMode && rz < 0 && onSel;
-				hand = selMode && rz < 0 && !onSel;
+				retap = onSel && !rot ? hit : -1;
+				armed = rz < 0 && !rot && onSel;
+				hand = rz < 0 && !rot && !onSel;
 				handMoved = false;
 				handHit = hit;
 				handX = t.px; handY = t.py;
 			}
-			if (drag || rzMoved || (kDown & ~KEY_TOUCH)) retap = -1;
+			if (drag || rzMoved) retap = -1;
 
 			if (hand && (kHeld & KEY_TOUCH)) {
 				handDrag(t.px, t.py);
 			} else if (hand) {
-				if (!handMoved) selPath = handHit < L->paths ? handHit : -1;
+				if (!handMoved) {
+					selPath = handHit < L->paths ? handHit : -1;
+					fromShape = false;
+				}
 				hand = false;
 			}
 
@@ -2161,82 +2116,14 @@ int main(void)
 			}
 			if (drag && !(kHeld & KEY_TOUCH)) { drag = false; editDirty = false; bakeLayer(active); }
 
-			if (selMode && !drag && selPath >= 0 && selPath < L->paths) {
-				Path *p = &L->path[selPath];
-				int h = ((kDown & KEY_DRIGHT) ? 1 : 0) - ((kDown & KEY_DLEFT) ? 1 : 0);
-				int v = ((kDown & KEY_DDOWN)  ? 1 : 0) - ((kDown & KEY_DUP)   ? 1 : 0);
-				int s = ((kDown & KEY_R) ? 1 : 0) - ((kDown & KEY_L) ? 1 : 0);
-				if ((h || v) && unitUndoPush(selPath)) {
-					float b[4];
-					unitBBox(L, selPath, b);
-					for (int i = 0; i < L->paths; i++) {
-						if (!inUnit(L, i, selPath)) continue;
-						if (xform) pathTransformAbout(&L->path[i], (b[0] + b[2]) / 2, (b[1] + b[3]) / 2,
-						                              h * 0.0872665f, v < 0 ? 1.1f : v > 0 ? 1.0f / 1.1f : 1.0f);
-						else       pathTranslate(&L->path[i], h, v);
-					}
-					if (!xform) { curX += h; curY += v; }
-					bakeLayer(active);
-				}
-				if (s && !xform) {
-					int w = p->width + s * 2;
-					if (w >= 2 && w <= MAX_R * 2 && unitUndoPush(selPath)) {
-						for (int i = 0; i < L->paths; i++) {
-							int wi = L->path[i].width + s * 2;
-							if (inUnit(L, i, selPath) && wi >= 2 && wi <= MAX_R * 2) L->path[i].width = wi;
-						}
-						bakeLayer(active);
-					}
-				} else if (s) {
-					selPath = unitMove(selPath, s);
-					p = &L->path[selPath];
-				}
-				if ((kDown & KEY_SELECT) && xform && p->count > 2) {
-					if (unitUndoPush(selPath)) {
-						bool fill = !(p->closed && p->filled);
-						for (int i = 0; i < L->paths; i++) {
-							if (!inUnit(L, i, selPath) || L->path[i].count <= 2) continue;
-							L->path[i].filled = fill;
-							if (fill) L->path[i].closed = true;
-						}
-						bakeLayer(active);
-					}
-				} else if ((kDown & KEY_SELECT) && !xform) {
-					panelOpenSel(selPath);
-					picker = true;
-				}
-				if (kDown & KEY_X) {
-					unitDelete(selPath);
-					selPath = -1;
-				} else if (kDown & KEY_A) {
-					nodeEnter(0);
-				}
-			}
-			if (selMode && retap >= 0 && (kUp & KEY_TOUCH) && !drag && retap < L->paths) {
+			if (retap >= 0 && (kUp & KEY_TOUCH) && !drag && retap < L->paths) {
 				selPath = retap;                       // num grupo, o membro tocado
 				nodeEnter(nodeNearest(&L->path[retap], curX, curY));
 				retap = -1;
 			}
 		} else {
-			if (kDown & KEY_DUP   && brushR < MAX_R) buildMask(++brushR);
-			if (kDown & KEY_DDOWN && brushR > 1)     buildMask(--brushR);
-			// o toque ignorado so acaba quando a caneta sai: no quadro que abre
-			// o desenho kHeld vem zerado, e a escolha deixava um ponto
+			// o toque ignorado so acaba quando a caneta sai
 			if (pen == 3 && !(hidKeysHeld() & KEY_TOUCH)) pen = 0;
-			if (healthy && pen == 0) {
-				if (kDown & KEY_START)  { menuOpen = true; menuSel = 0; }
-				if (kDown & KEY_SELECT) picker = true;
-				// abas: Y mover, X pincel, B borracha, A formas
-				if (kDown & KEY_B) { eraser = tool ? true : !eraser; tool = SH_BRUSH; dropper = false; }
-				if (kDown & KEY_DLEFT  && active > 0)           setActive(active - 1);
-				if (kDown & KEY_DRIGHT && active < NLAYERS - 1) setActive(active + 1);
-				if (kDown & KEY_X) {          // no pincel, X de novo e o conta-gotas
-					if (!tool && !eraser) dropper = !dropper;
-					else { tool = SH_BRUSH; eraser = false; }
-				}
-				if (kDown & KEY_A) { shapeWin = true; shapeSel = tool ? tool : SH_RECT; dropper = false; }
-				if (kDown & KEY_Y) moveEnter();
-			}
 
 			if (kUp & KEY_TOUCH) {
 				// suavizacao forte atrasa o traco: leva a ponta ate onde a caneta parou
@@ -2248,7 +2135,7 @@ int main(void)
 				if (pen == 4) shapeCommit();
 				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
 				pen = 0;                     // no release as coordenadas mentem
-			} else if (healthy && !menuOpen && !selMode && !shapeWin && pen != 3 && (kHeld & KEY_TOUCH)) {
+			} else if (healthy && pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
 				hidTouchRead(&t);
 				if (dropper) {
@@ -2263,8 +2150,8 @@ int main(void)
 						dropper = false;
 						pen = 3;                 // o resto do toque nao pinta
 					}
-				} else if (layer[active].locked) {
-					lockWarn("Camada bloqueada");
+				} else if (layerShut(active)) {
+					lockWarn(layer[active].hidden ? "Camada oculta" : "Camada bloqueada");
 					pen = 3;
 				} else if (tool) {
 					float x = vx + t.px / vz, y = vy + t.py / vz;
@@ -2273,7 +2160,7 @@ int main(void)
 					} else {
 						if (pen == 1) { sx0 = x; sy0 = y; pen = 4; }
 						sx1 = x; sy1 = y;
-						if (kHeld & atalho[ATL_HOLD].keys) { shapeLock(tool, sx0, sy0, &sx1, &sy1); rUsed = true; }
+						if (kHeld & KEY_R) shapeLock(tool, sx0, sy0, &sx1, &sy1);
 					}
 				} else if (eraser && layer[active].kind == LK_VECTOR) {
 					// borracha em vetor apaga o caminho inteiro sob a caneta;
@@ -2311,10 +2198,14 @@ int main(void)
 				}
 			}
 		}
+		// a janela mudou com a caneta na tela: a de baixo nao recebe o resto
+		if ((menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : 0) != modal &&
+		    (hidKeysHeld() & KEY_TOUCH))
+			swallow = true;
 
 		if ((nodeMode || drag) && editDirty) editLive();
 		// time-lapse: um quadro por acao, so quando ela terminou
-		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !(kHeld & KEY_TOUCH)) {
+		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !padHeld && !(kHeld & KEY_TOUCH)) {
 			tlCapture();
 			tlPending = false;
 		}
@@ -2336,24 +2227,21 @@ int main(void)
 		C2D_TargetClear(top, UI_BG);
 		C2D_SceneBegin(top);
 
-		if (configOpen) {
-			configDrawTop(textBuf);
-		} else if (atHome) {
+		if (atHome) {
 			homeDrawTop(textBuf);
 			if (flashFrames > 0) C2D_DrawRectSolid(372, 4, 0.5f, 20, 8, UI_BAD);
 		} else {
 			const float k = 0.825f;           // previa 264x198, acima da legenda
 			C2D_DrawRectSolid(0, 0, 0.05f, 264, 198, UI_WHITE);
 			for (int i = 0; i < NLAYERS; i++)
-				C2D_DrawImageAt(layer[i].img, 0, 0, 0.1f + i * 0.05f, NULL, k, k);
+				if (!layer[i].hidden)
+					C2D_DrawImageAt(layer[i].img, 0, 0, 0.1f + i * 0.05f, NULL, k, k);
 			if (vz > 1 || vx != 0 || vy != 0) {
 				float x0 = fmaxf(vx, 0) * k, x1 = fminf(vx + CANVAS_W / vz, CANVAS_W) * k;
 				float y0 = fmaxf(vy, 0) * k, y1 = fminf(vy + CANVAS_H / vz, CANVAS_H) * k;
 				box(x0, y0, x1 - x0, y1 - y0, UI_ACCENT, 0.4f);
 			}
 			if (elemOpen) elemDrawTop(k);
-			else if (selMode || nodeMode)
-				C2D_DrawCircleSolid(curX * k, curY * k, 0.45f, 2.5f, UI_ACCENT);
 
 			// coluna: camadas, pincel, referencia
 			for (int i = 0; i < NLAYERS; i++) {
@@ -2362,6 +2250,10 @@ int main(void)
 				C2D_DrawRectSolid(274, ty, 0.2f, 48, 36, UI_WHITE);
 				C2D_DrawImageAt(layer[i].img, 274, ty, 0.3f, NULL, 0.15f, 0.15f);
 				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 331, ty + 11, UI_MUTED, 0.3f);
+				if (layer[i].hidden) {
+					C2D_DrawRectSolid(274, ty, 0.32f, 48, 36, UI_SCRIM);
+					uiIcon(IC_EYE_OFF, 291, ty + 11, UI_TEXT, 0.4f);
+				}
 				if (layer[i].locked) {
 					uiRound(304, ty + 18, 16, 16, 4, UI_SURF, 0.35f);
 					uiIcon(IC_LOCK, 305, ty + 19, UI_TEXT, 0.4f);
@@ -2411,36 +2303,34 @@ int main(void)
 				}
 			}
 			// ampliado: o fator e como mover a vista
-			if (vz > 1 && !menuOpen && !picker) {
+			if (vz > 1) {
 				char s[12];
-				snprintf(s, sizeof s, "%.1fx  L +", vz);
-				uiRound(4, 170, 90, 18, 4, UI_SURF, 0.55f);
+				snprintf(s, sizeof s, "%.1fx", vz);
+				uiRound(4, 170, 44, 18, 4, UI_SURF, 0.55f);
 				text(textBuf, s, 9, 171, 0.58f, UI_TEXT);
-				uiIcon(IC_PAN, 75, 172, UI_TEXT, 0.58f);
 			}
 			if (lockFrames > 0) {
 				lockFrames--;
 				uiRound(56, 6, 152, 20, 6, UI_SURF, 0.56f);
 				text(textBuf, lockMsg, 66, 8, 0.59f, UI_TEXT);
 			}
-			drawBar(textBuf, menuOpen, picker);
+			drawBar(textBuf);
 		}
 		if (flashFrames > 0) flashFrames--;
+		if (ringFrames > 0) ringFrames--;
 
 		// ---- tela de baixo: o canvas na vista ampliada
 		// Redesenhar as curvas ampliadas custa caro. Sem entrada e sem a vista
 		// ou o cursor andarem, o quadro anterior continua na tela.
 		bool moved = vx != seen[0] || vy != seen[1] || curX != seen[2] || curY != seen[3] || vz != seen[4];
 		seen[0] = vx; seen[1] = vy; seen[2] = curX; seen[3] = curY; seen[4] = vz;
-		if (atHome || configOpen || vz <= 1 || moved || busyShown || (hidKeysHeld() | hidKeysUp())) still = 0;
+		if (atHome || vz <= 1 || moved || busyShown || ringFrames > 0 || (hidKeysHeld() | hidKeysUp())) still = 0;
 		else if (still < 100) still++;
 		busyShown = false;
 		if (still < 4) {
 		C2D_TargetClear(bot, UI_BG);
 		C2D_SceneBegin(bot);
-		if (configOpen) {
-			configDraw(textBuf);
-		} else if (atHome) {
+		if (atHome) {
 			if (!playFile) homeDrawBottom(textBuf);
 		} else if (elemOpen) {
 			elemDraw(textBuf);
@@ -2448,6 +2338,7 @@ int main(void)
 			C2D_DrawRectSolid(-vx * vz, -vy * vz, 0.05f, CANVAS_W * vz, CANVAS_H * vz, UI_WHITE);
 			for (int i = 0; i < NLAYERS; i++) {
 				float z = 0.1f + i * 0.1f;
+				if (layer[i].hidden) continue;
 				// ampliado, o vetor e redesenhado das curvas; durante o
 				// traco vale o bitmap, que e onde o traco cru esta
 				if (vz > 1 && layer[i].kind == LK_VECTOR && !(i == active && pen == 2) && !translucent(i))
@@ -2474,9 +2365,23 @@ int main(void)
 				const Layer *L = &layer[active];
 				clipX0 = vx; clipY0 = vy;
 				clipX1 = vx + CANVAS_W / vz; clipY1 = vy + CANVAS_H / vz;
-				if (nodeMode && selPath >= 0 && selPath < L->paths)
-					drawPathOverlay(&L->path[selPath], 0.0f, 0.0f, vx, vy, vz, vz, false);
-				else if (selMode && selPath >= 0 && selPath < L->paths) {
+				if (nodeMode && selPath >= 0 && selPath < L->paths) {
+					const Path *p = &L->path[selPath];
+					drawPathOverlay(p, 0.0f, 0.0f, vx, vy, vz, vz, false);
+					// enquanto a espessura muda: o anel dela em volta do no
+					if (ringFrames > 0 && nodeIdx >= 0) {
+						uiRing(((float)p->n[nodeIdx].x / SUB - vx) * vz,
+						       ((float)p->n[nodeIdx].y / SUB - vy) * vz,
+						       nodeWidth(p, nodeIdx) * 0.5f * vz, 0.945f);
+					}
+					if (nodeIdx >= 0) {
+						char s[48];
+						snprintf(s, sizeof s, "n\xC3\xB3 %d/%d  -  %d px", nodeIdx + 1, p->count,
+						         (int)lrintf(nodeWidth(p, nodeIdx)));
+						uiRound(4, SB_Y - 22, 132, 19, 6, UI_SURF, 0.955f);
+						text(textBuf, s, 10, SB_Y - 21, 0.97f, UI_TEXT);
+					}
+				} else if (selMode && selPath >= 0 && selPath < L->paths) {
 					float b[4];
 					unitBBox(L, selPath, b);
 					float x0 = (b[0] - vx) * vz, y0 = (b[1] - vy) * vz;
@@ -2487,11 +2392,14 @@ int main(void)
 						C2D_DrawRectSolid(hx - 4, hy - 4, 0.91f, 8, 8, UI_ACCENT);
 						C2D_DrawRectSolid(hx - 2.5f, hy - 2.5f, 0.92f, 5, 5, UI_WHITE);
 					}
+					float rx, ry;                     // a alca de girar
+					rotHandle(b, &rx, &ry);
+					C2D_DrawLine(rx, ry, UI_ACCENT, rx, ry < y0 ? y0 : ry > y0 + h ? y0 + h : y0,
+					             UI_ACCENT, 1.0f, 0.9f);
+					C2D_DrawCircleSolid(rx, ry, 0.91f, 6.0f, UI_ACCENT);
+					C2D_DrawCircleSolid(rx, ry, 0.92f, 3.5f, UI_WHITE);
 				}
-				float sx = (curX - vx) * vz, sy = (curY - vy) * vz;
-				u32 cc = grabbed ? UI_ACCENT : UI_BAD;
-				C2D_DrawLine(sx - 7, sy, cc, sx + 7, sy, cc, 1.0f, 0.95f);
-				C2D_DrawLine(sx, sy - 7, cc, sx, sy + 7, cc, 1.0f, 0.95f);
+				if (barShown()) barDraw(textBuf);
 			}
 			if (picker) {
 				pickerDraw(colH, colS, colV, opacity, brushR);
