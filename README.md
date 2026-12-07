@@ -11,7 +11,7 @@ falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roa
 
 - Canvas 320×240 1:1 na tela de baixo, três camadas compostas pela GPU
 - Pincel redondo com máscara pré-calculada e interpolação de traço
-- Borracha por alpha, paleta HSV com matiz e 16 swatches
+- Borracha por alpha, paleta HSV com opacidade, 16 swatches e conta-gotas
 - Desfazer/refazer em 16 passos, com três naturezas (pixels, caminhos, nós)
 - Camada vetorial: o traço vira caminho Bézier, com seleção e edição de nós
 - Zoom até 8× na tela de baixo, com a de cima mostrando o canvas inteiro
@@ -117,10 +117,10 @@ retângulo na área ampliada, e uma barra com os botões do modo atual.
 | D-pad ←/→ | trocar de camada |
 | L / R | desfazer / refazer |
 | B | borracha (em camada vetorial, apaga o caminho tocado) |
-| Select | paleta |
+| Select | paleta, com opacidade e conta-gotas |
 | Y | modo seleção (só em camada vetorial) |
 | A | salvar projeto |
-| X | exportar PNG |
+| X | conta-gotas: o próximo toque pega a cor |
 | Start | menu: salvar, exportar PNG ou SVG, tipo da camada, voltar ao início |
 
 ### Modo seleção

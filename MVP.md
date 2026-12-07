@@ -953,3 +953,10 @@ baixo. O time-lapse anexa um quadro RGB565 comprimido por ação, até 3000.
 > redesenhada. Se pesar no console, guardar a vista numa textura.
 
 Desenhos gravados antes do time-lapse começam o filme na primeira ação nova.
+
+## Opacidade e conta-gotas
+
+Um traço translúcido compõe cada pixel uma vez só (`strokeBase` + cobertura
+máxima). Nos caminhos, o byte alto de `rgba` guarda a transparência: 0 é
+opaco, então arquivos antigos abrem iguais. Ampliada, uma camada vetorial com
+transparência é mostrada pelo bitmap, para as junções não se somarem.

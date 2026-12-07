@@ -62,6 +62,13 @@ static void bakeLayer(int li);   // definido junto do pincel, que ele reusa
 static u8   mask[MASK_DIM * MASK_DIM];
 static int  brushR = 6;
 static u32  brushRGB;
+static int  opacity = 255;
+static bool dropper;
+// Traco translucido: cada pixel compoe UMA vez sobre o estado anterior ao
+// traco, com a maior cobertura vista. Senao as estampas se somam e escurecem.
+static bool stroking;
+static u32  strokeBase[320 * 240];
+static u8   strokeCov[320 * 240];
 static bool eraser, picker;
 static RefImage ref;
 static bool projDirty;
@@ -101,6 +108,40 @@ static void buildMask(int r)
 	}
 }
 
+// Pinta (ou apaga) um pixel com alpha "reto": a cor nao escurece sobre
+// transparente.
+static inline u32 paintPixel(u32 d, u32 a)
+{
+	u32 ia = 255 - a, da = d & 0xFF;
+	if (eraser) return (d & ~0xFFu) | (da * ia / 255);
+	u32 keep = da * ia / 255, out = a + keep;
+	if (!out) return d;
+	u8 sr = brushRGB >> 16, sg = brushRGB >> 8, sb = brushRGB;
+	return RGBA8((sr * a + (d >> 24) * keep) / out,
+	             (sg * a + ((d >> 16) & 0xFF) * keep) / out,
+	             (sb * a + ((d >> 8) & 0xFF) * keep) / out, out);
+}
+
+static inline void plot(int x, int y, u32 a)
+{
+	if (!stroking) {
+		canvas[y * TEX_W + x] = paintPixel(canvas[y * TEX_W + x], a);
+		return;
+	}
+	int i = y * CANVAS_W + x;
+	if (a <= strokeCov[i]) return;
+	strokeCov[i] = a;
+	canvas[y * TEX_W + x] = paintPixel(strokeBase[i], a);
+}
+
+static void strokeBegin(void)
+{
+	for (int y = 0; y < CANVAS_H; y++)
+		memcpy(strokeBase + y * CANVAS_W, canvas + y * TEX_W, CANVAS_W * 4);
+	memset(strokeCov, 0, sizeof strokeCov);
+	stroking = true;
+}
+
 static void stamp(int cx, int cy)
 {
 	int r = brushR, dim = 2 * r + 1;
@@ -112,32 +153,14 @@ static void stamp(int cx, int cy)
 	int ey = (y0 + dim > CANVAS_H) ? CANVAS_H - y0 : dim;
 	if (sx >= ex || sy >= ey) return;
 
-	u8 sr = brushRGB >> 16, sg = brushRGB >> 8, sb = brushRGB;
-
 	for (int y = sy; y < ey; y++) {
-		u32       *row  = canvas + (y0 + y) * TEX_W + x0;
-		const u8  *mrow = mask + y * MASK_DIM;
+		const u8 *mrow = mask + y * MASK_DIM;
 		for (int x = sx; x < ex; x++) {
-			u32 a = mrow[x];
-			if (!a) continue;
-			u32 ia = 255 - a;
-			u32 d  = row[x];
-			u8  dr = d >> 24, dg = d >> 16, db = d >> 8, da = d;
-			if (eraser) {
-				// alpha reto: so o alpha cai, o RGB fica como esta
-				row[x] = RGBA8(dr, dg, db, da * ia / 255);
-			} else {
-				row[x] = RGBA8((sr * a + dr * ia) / 255,
-				               (sg * a + dg * ia) / 255,
-				               (sb * a + db * ia) / 255,
-				               a + da * ia / 255);
-			}
+			u32 a = mrow[x] * opacity / 255;
+			if (a) plot(x0 + x, y0 + y, a);
 		}
 	}
 }
-
-// shortcut: source-over por stamp satura o miolo quando o pincel for
-// translucido. Acumular o traco num buffer a parte quando a opacidade entrar.
 
 static float residual;   // sobra de espacamento, atravessa os segmentos
 
@@ -423,19 +446,28 @@ static void bakePath(int li, const Path *p)
 	if (p->count < 2) return;
 
 	int   sR = brushR; u32 sC = brushRGB; bool sE = eraser; u32 *sCv = canvas;
+	int   sO = opacity; bool sS = stroking;
 	float sRes = residual;
 
 	brushR = p->width / 2;
 	if (brushR < 1)     brushR = 1;
 	if (brushR > MAX_R) brushR = MAX_R;
-	brushRGB = p->rgba;
+	brushRGB = p->rgba & 0xFFFFFF;
+	opacity  = 255 - (p->rgba >> 24);
 	eraser   = false;
 	canvas   = layer[li].px;
 	buildMask(brushR);
 	residual = 0.0f;
 
-	if (p->closed && p->filled)
-		pathFillPixels(p, canvas, CANVAS_W, CANVAS_H, TEX_W, (p->rgba << 8) | 0xFF);
+	stroking = false;
+	if (opacity < 255) strokeBegin();   // contorno e preenchimento contam uma vez
+	if (p->closed && p->filled) {
+		static u32 mark[320 * 240];
+		memset(mark, 0, sizeof mark);
+		pathFillPixels(p, mark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
+		for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
+			if (mark[i]) plot(i % CANVAS_W, i / CANVAS_W, opacity);
+	}
 
 	float ax, ay;
 	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
@@ -452,6 +484,7 @@ static void bakePath(int li, const Path *p)
 	}
 
 	brushR = sR; brushRGB = sC; eraser = sE; canvas = sCv; residual = sRes;
+	opacity = sO; stroking = sS;
 	buildMask(brushR);
 }
 
@@ -599,6 +632,14 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 	}
 }
 
+// Linhas e circulos sobrepostos se somariam: caminho translucido usa o bitmap.
+static bool translucent(int li)
+{
+	for (int k = 0; k < layer[li].paths; k++)
+		if (layer[li].path[k].rgba >> 24) return true;
+	return false;
+}
+
 static float clipX0, clipY0, clipX1, clipY1;
 static bool inClip(float x, float y)
 {
@@ -741,6 +782,20 @@ static bool undoSelfTest(void)
 	return true;
 }
 
+static bool opacitySelfTest(void)
+{
+	int  sr = brushR, so = opacity; u32 sc = brushRGB;
+	setActive(0); clearLayer();
+	brushR = 8; buildMask(brushR); brushRGB = 0xFF0000; opacity = 128;
+	strokeBegin();
+	stamp(50, 50); stamp(50, 50);
+	stroking = false;
+	u32 px = canvas[50 * TEX_W + 50];
+	brushR = sr; brushRGB = sc; opacity = so; buildMask(brushR);
+	clearLayer();
+	return px == RGBA8(255, 0, 0, 128);
+}
+
 static bool colorSelfTest(void)
 {
 	return hsv2rgb(  0, 1, 1) == 0xFF0000 &&
@@ -808,7 +863,7 @@ static void vectorCommit(void)
 		for (int i = L->paths; i < L->pathsHi; i++) pathFree(&L->path[i]);
 		L->pathsHi = L->paths;                      // o refazer pendente morre aqui
 		Path np;
-		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL / vz, (u8)(brushR * 2), brushRGB)) {
+		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL / vz, (u8)(brushR * 2), brushRGB | ((u32)(255 - opacity) << 24))) {
 			L->path[L->paths++] = np;
 			L->pathsHi = L->paths;
 		}
@@ -990,9 +1045,11 @@ static bool exportSVG(void)
 			if (p->closed) fprintf(f, " Z");
 			fprintf(f, "\" stroke=\"#%06lx\" stroke-width=\"%g\" stroke-linecap=\"round\" "
 			           "stroke-linejoin=\"round\" fill-rule=\"evenodd\" fill=",
-			        (unsigned long)p->rgba, p->width * 0.85);
-			if (p->closed && p->filled) fprintf(f, "\"#%06lx\"/>\n", (unsigned long)p->rgba);
-			else                        fprintf(f, "\"none\"/>\n");
+			        (unsigned long)(p->rgba & 0xFFFFFF), p->width * 0.85);
+			if (p->closed && p->filled) fprintf(f, "\"#%06lx\"", (unsigned long)(p->rgba & 0xFFFFFF));
+			else                        fprintf(f, "\"none\"");
+			if (p->rgba >> 24) fprintf(f, " opacity=\"%.2f\"", (255 - (p->rgba >> 24)) / 255.0);
+			fprintf(f, "/>\n");
 		}
 	}
 	fprintf(f, "</svg>\n");
@@ -1000,6 +1057,18 @@ static bool exportSVG(void)
 	ok = (fclose(f) == 0) && ok;
 	if (!ok) remove(path);
 	return ok;
+}
+
+static u32 pickColor(int x, int y)
+{
+	u32 r = 255, g = 255, b = 255;
+	for (int i = 0; i < NLAYERS; i++) {
+		u32 s = layer[i].px[y * TEX_W + x], a = s & 0xFF, ia = 255 - a;
+		r = ((s >> 24) * a + r * ia) / 255;
+		g = (((s >> 16) & 0xFF) * a + g * ia) / 255;
+		b = (((s >> 8) & 0xFF) * a + b * ia) / 255;
+	}
+	return (r << 16) | (g << 8) | b;
 }
 
 static void flatten(u8 *flat)
@@ -1089,7 +1158,7 @@ static void drawHints(C2D_TextBuf buf, bool menu, bool pick)
 {
 	static const Hint draw_[] = { { "L", IC_UNDO }, { "R", IC_REDO }, { "L+|", IC_ZOOM }, { "O", IC_PAN },
 		{ "|", IC_SIZE }, { "=", IC_LAYERS }, { "B", IC_ERASER }, { "SEL", IC_PALETTE },
-		{ "Y", IC_SELECT }, { "ST", IC_MENU } };
+		{ "X", IC_DROPPER }, { "Y", IC_SELECT }, { "ST", IC_MENU } };
 	static const Hint sel_[] = { { "O", IC_SELECT }, { "+", IC_PAN }, { "L R", IC_WIDTH }, { "SEL", IC_PALETTE },
 		{ "X", IC_TRASH }, { "A", IC_NODES }, { "ST", IC_ROTATE }, { "B", IC_BACK } };
 	static const Hint xf_[] = { { "=", IC_ROTATE }, { "|", IC_ZOOM }, { "L R", IC_ORDER },
@@ -1147,6 +1216,7 @@ int main(void)
 	memset(layer[0].px, 0, TEX_W * TEX_H * 4);
 	if (healthy) healthy = colorSelfTest();
 	if (healthy) healthy = eraserSelfTest();
+	if (healthy) healthy = opacitySelfTest();
 	if (healthy) healthy = vetorSelfTest();
 	if (healthy) healthy = pickSelfTest();
 	if (healthy) healthy = editSelfTest();
@@ -1259,16 +1329,20 @@ int main(void)
 				if (!inside) {
 					if (kDown & KEY_TOUCH) picker = false;   // tocar fora fecha
 				} else {
-					pickerTouch(t.px, t.py, &colH, &colS, &colV);
-					brushRGB = hsv2rgb(colH, colS, colV);
-					eraser = false;          // escolher cor e querer pintar
-					picked = true;
+					bool wants = pickerTouch(t.px, t.py, &colH, &colS, &colV, &opacity);
+					if (wants && !selMode) {
+						picker = false; dropper = true;
+					} else if (!wants) {
+						brushRGB = hsv2rgb(colH, colS, colV);
+						eraser = false;          // escolher cor e querer pintar
+						picked = true;
+					}
 				}
 			}
 			// aberta a partir da selecao: ao fechar, pinta o caminho
 			if (!picker && picked && selMode && selPath >= 0 && selPath < layer[active].paths) {
 				undoPushNodes(selPath);
-				layer[active].path[selPath].rgba = brushRGB;
+				layer[active].path[selPath].rgba = brushRGB | ((u32)(255 - opacity) << 24);
 				bakeLayer(active);
 				picked = false;
 			}
@@ -1441,7 +1515,7 @@ int main(void)
 				if (kDown & KEY_DRIGHT && active < NLAYERS - 1) setActive(active + 1);
 				if (kDown & KEY_L) undoDo();
 				if (kDown & KEY_R) undoRedo();
-				if (kDown & KEY_X) { flashOk = exportPNG(); flashFrames = 90; }
+				if (kDown & KEY_X) dropper = !dropper;
 				if (kDown & KEY_A) { flashOk = projDoSave(); flashFrames = 90; }
 				if ((kDown & KEY_Y) && layer[active].kind == LK_VECTOR) {
 					selMode = true; selPath = -1; nodeIdx = -1;
@@ -1450,12 +1524,25 @@ int main(void)
 			}
 
 			if (kUp & KEY_TOUCH) {
+				stroking = false;
 				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
 				pen = 0;                     // no release as coordenadas mentem
 			} else if (healthy && !menuOpen && pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
 				hidTouchRead(&t);
-				if (eraser && layer[active].kind == LK_VECTOR) {
+				if (dropper) {
+					// como no pincel, a primeira amostra do toque e descartada
+					if (!(kDown & KEY_TOUCH)) {
+						int x = (int)(vx + t.px / vz), y = (int)(vy + t.py / vz);
+						if (x >= 0 && y >= 0 && x < CANVAS_W && y < CANVAS_H) {
+							brushRGB = pickColor(x, y);
+							rgb2hsv(brushRGB, &colH, &colS, &colV);
+							eraser = false;
+						}
+						dropper = false;
+						pen = 3;                 // o resto do toque nao pinta
+					}
+				} else if (eraser && layer[active].kind == LK_VECTOR) {
 					// borracha em vetor apaga o caminho inteiro sob a caneta;
 					// como no pincel, a primeira amostra e descartada
 					if (!(kDown & KEY_TOUCH)) {
@@ -1472,6 +1559,7 @@ int main(void)
 					if (pen == 1) {
 						px = nx; py = ny; pen = 2;
 						undoPush();          // so aqui: toque de 1 frame nao vira passo
+						if (opacity < 255) strokeBegin();
 						stamp((int)px, (int)py);
 						sampN = 0; sampAdd(px, py);
 					} else {
@@ -1528,7 +1616,8 @@ int main(void)
 			}
 			float br = brushR > 16 ? 16 : brushR;
 			if (eraser) uiIcon(IC_ERASER, 321, 135, UI_INK, 0.3f);
-			else        C2D_DrawCircleSolid(328, 142, 0.3f, br, c2d_of(brushRGB));
+			else        C2D_DrawCircleSolid(328, 142, 0.3f, br, (c2d_of(brushRGB) & 0x00FFFFFF) | ((u32)opacity << 24));
+			if (dropper) box(351, 130, 34, 24, UI_ACCENT, 0.35f);
 			C2D_DrawRectSolid(356, 134, 0.3f, 24, 16, c2d_of(brushRGB));
 			if (ref.ok) refDraw(&ref, 292.0f, 162.0f, 104.0f, 50.0f);
 
@@ -1558,7 +1647,7 @@ int main(void)
 				float z = 0.1f + i * 0.1f;
 				// ampliado, o vetor e redesenhado das curvas; durante o
 				// traco vale o bitmap, que e onde o traco cru esta
-				if (vz > 1 && layer[i].kind == LK_VECTOR && !(i == active && pen == 2))
+				if (vz > 1 && layer[i].kind == LK_VECTOR && !(i == active && pen == 2) && !translucent(i))
 					for (int k = 0; k < layer[i].paths; k++)
 						drawPathVector(&layer[i].path[k], 0, 0, vx, vy, CANVAS_W / vz, CANVAS_H / vz, vz, z);
 				else
@@ -1575,7 +1664,7 @@ int main(void)
 				C2D_DrawLine(sx - 7, sy, cc, sx + 7, sy, cc, 1.0f, 0.95f);
 				C2D_DrawLine(sx, sy - 7, cc, sx, sy + 7, cc, 1.0f, 0.95f);
 			}
-			if (picker) pickerDraw(colH, colS, colV);
+			if (picker) pickerDraw(colH, colS, colV, opacity);
 			if (menuOpen) menuDraw(textBuf);
 		}
 		}

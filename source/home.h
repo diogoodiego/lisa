@@ -58,7 +58,7 @@ static void docReset(void)
 		for (int y = 0; y < CANVAS_H; y++) memset(layer[i].px + y * TEX_W, 0, CANVAS_W * 4);
 	}
 	setActive(0);
-	selMode = nodeMode = xform = drag = picker = eraser = false;
+	selMode = nodeMode = xform = drag = picker = eraser = dropper = stroking = false;
 	selPath = nodeIdx = -1;
 	grabbed = hover = 0;
 	vz = 1; vx = vy = 0;

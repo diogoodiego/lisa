@@ -19,6 +19,14 @@
 #define PV_X   195
 #define PV_Y   35
 #define PV_SZ  40
+#define OP_X   195      // opacidade
+#define OP_Y   95
+#define OP_W   95
+#define OP_H   18
+#define DR_X   195      // conta-gotas
+#define DR_Y   125
+#define DR_W   40
+#define DR_H   30
 #define SW_X   30
 #define SW_Y   165
 #define SW_W   30
@@ -50,34 +58,52 @@ static u32 hsv2rgb(float h, float s, float v)
 	        (u32)((b + m) * 255.0f + 0.5f);
 }
 
+// Caminho inverso, para o conta-gotas deixar os marcadores coerentes.
+static void rgb2hsv(u32 rgb, float *h, float *s, float *v)
+{
+	float r = ((rgb >> 16) & 0xFF) / 255.0f, g = ((rgb >> 8) & 0xFF) / 255.0f, b = (rgb & 0xFF) / 255.0f;
+	float hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b)), d = hi - lo;
+	*v = hi;
+	*s = hi > 0 ? d / hi : 0;
+	if (d <= 0) return;                   // cinza: mantem o matiz anterior
+	float x = hi == r ? (g - b) / d : hi == g ? (b - r) / d + 2 : (r - g) / d + 4;
+	*h = x < 0 ? x * 60 + 360 : x * 60;
+}
+
 static inline u32 c2d_of(u32 rgb)
 {
 	return C2D_Color32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 }
 
-// Devolve true se o toque foi consumido pela paleta.
-static bool pickerTouch(int x, int y, float *h, float *s, float *v)
+// Devolve true se o toque pediu o conta-gotas.
+static bool pickerTouch(int x, int y, float *h, float *s, float *v, int *opacity)
 {
+	if (x >= DR_X && x < DR_X + DR_W && y >= DR_Y && y < DR_Y + DR_H) return true;
+	if (x >= OP_X - 4 && x < OP_X + OP_W + 4 && y >= OP_Y - 4 && y < OP_Y + OP_H + 4) {
+		int o = (x - OP_X) * 255 / (OP_W - 1);
+		*opacity = o < 12 ? 12 : o > 255 ? 255 : o;     // nunca invisivel
+		return false;
+	}
 	if (x >= SV_X && x < SV_X + SV_SZ && y >= SV_Y && y < SV_Y + SV_SZ) {
 		*s = (float)(x - SV_X) / (SV_SZ - 1);
 		*v = 1.0f - (float)(y - SV_Y) / (SV_SZ - 1);
-		return true;
+		return false;
 	}
 	if (x >= HU_X && x < HU_X + HU_W && y >= HU_Y && y < HU_Y + HU_H) {
 		*h = 360.0f * (float)(y - HU_Y) / (HU_H - 1);
-		return true;
+		return false;
 	}
 	for (int i = 0; i < 16; i++) {
 		int sx = SW_X + (i % 8) * SW_W, sy = SW_Y + (i / 8) * (SW_H + 2);
 		if (x >= sx && x < sx + SW_W - 2 && y >= sy && y < sy + SW_H - 2) {
 			*h = swatch[i][0]; *s = swatch[i][1]; *v = swatch[i][2];
-			return true;
+			return false;
 		}
 	}
-	return true;   // dentro do modal: engole o toque de qualquer jeito
+	return false;
 }
 
-static void pickerDraw(float h, float s, float v)
+static void pickerDraw(float h, float s, float v, int opacity)
 {
 	C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(0, 0, 0, 0x90));
 	C2D_DrawRectSolid(PK_X, PK_Y, 0.55f, PK_W, PK_H, C2D_Color32(0x28, 0x26, 0x24, 0xFF));
@@ -106,6 +132,20 @@ static void pickerDraw(float h, float s, float v)
 	C2D_DrawRectSolid(PV_X - 2, PV_Y - 2, 0.6f, PV_SZ + 4, PV_SZ + 4,
 	                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
 	C2D_DrawRectSolid(PV_X, PV_Y, 0.65f, PV_SZ, PV_SZ, c2d_of(hsv2rgb(h, s, v)));
+
+	// opacidade: do transparente ao cheio, sobre branco
+	u32 full = c2d_of(hsv2rgb(h, s, v));
+	u32 none = full & 0x00FFFFFF;
+	C2D_DrawRectSolid(OP_X, OP_Y, 0.6f, OP_W, OP_H, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+	C2D_DrawRectangle(OP_X, OP_Y, 0.62f, OP_W, OP_H, none, full, none, full);
+	C2D_DrawRectSolid(OP_X + opacity * (OP_W - 1) / 255 - 2, OP_Y - 3, 0.65f, 4, OP_H + 6,
+	                  C2D_Color32(0x80, 0x80, 0x80, 0xFF));
+
+	// conta-gotas
+	u32 ink = C2D_Color32(0x26, 0x24, 0x22, 0xFF);
+	C2D_DrawRectSolid(DR_X, DR_Y, 0.6f, DR_W, DR_H, C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+	C2D_DrawLine(DR_X + 11, DR_Y + 23, ink, DR_X + 25, DR_Y + 9, ink, 4.0f, 0.65f);
+	C2D_DrawCircleSolid(DR_X + 27, DR_Y + 8, 0.65f, 5.0f, ink);
 
 	for (int i = 0; i < 16; i++) {
 		int sx = SW_X + (i % 8) * SW_W, sy = SW_Y + (i / 8) * (SW_H + 2);

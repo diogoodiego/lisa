@@ -18,7 +18,7 @@ enum {
 	IC_NONE, IC_UNDO, IC_REDO, IC_SIZE, IC_LAYERS, IC_ERASER, IC_PALETTE, IC_SELECT,
 	IC_MENU, IC_ZOOM, IC_PAN, IC_NODES, IC_TRASH, IC_ROTATE, IC_FILL, IC_PLUS,
 	IC_CURVE, IC_LOOP, IC_GRAB, IC_WIDTH, IC_ORDER, IC_BACK, IC_CHECK,
-	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT
+	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -82,6 +82,8 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 	case IC_PAUSE: C2D_DrawRectSolid(x+3,y+2,z,3,10,c); C2D_DrawRectSolid(x+8,y+2,z,3,10,c); break;
 	case IC_POWER: box(x+2,y+4,10,9,c,z); ln(x+7,y,x+7,y+8,c,z); break;
 	case IC_PREVNEXT: tri(x,y+7,x+5,y+3,x+5,y+11,c,z); tri(x+14,y+7,x+9,y+3,x+9,y+11,c,z); break;
+	case IC_DROPPER: ln(x+2,y+12,x+9,y+5,c,z); C2D_DrawCircleSolid(x+10.5f,y+3.5f,z,3.2f,c);
+		C2D_DrawRectSolid(x,y+12,z,2,2,c); break;
 	default: break;
 	}
 }
@@ -92,30 +94,38 @@ typedef struct { const char *key; u8 icon; } Hint;
 static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y)
 {
 	C2D_DrawRectSolid(0, y, 0.6f, 400, 24, UI_INK);
-	float step = 400.0f / n, x = 0;
-	for (int i = 0; i < n; i++, x += step) {
+	C2D_Text t[12];
+	float    w[12], aw[12], kw[12], total = 0;
+	char     dir[12];
+	if (n > 12) n = 12;
+	// mede tudo antes: a sobra vira espaco igual entre os itens
+	for (int i = 0; i < n; i++) {
 		// '|' no fim = D-pad cima/baixo, '=' = esquerda/direita (a fonte nao tem setas)
 		char   label[8];
 		size_t l = strlen(h[i].key);
-		char   dir = (h[i].key[l - 1] == '|' || h[i].key[l - 1] == '=') ? h[i].key[l - 1] : 0;
-		snprintf(label, sizeof label, "%.*s", (int)(dir ? l - 1 : l), h[i].key);
-		C2D_Text t;
-		C2D_TextParse(&t, buf, label);
-		float w = 0, th = 0;
-		C2D_TextGetDimensions(&t, 0.4f, 0.4f, &w, &th);
-		float aw = dir ? 12 : 0;
-		float kw = w + aw + 5 < 14 ? 14 : w + aw + 5;
-		float sx = x + (step - kw - 16) / 2;
-		float tx = sx + (kw - w - aw) / 2, ax = tx + w + 6, ay = y + 12;
-		C2D_DrawRectSolid(sx, y + 5, 0.65f, kw, 14, UI_PAPER);
-		C2D_DrawText(&t, C2D_WithColor, tx, y + 6, 0.7f, 0.4f, 0.4f, UI_INK);
-		if (dir == '|') {
+		dir[i] = (h[i].key[l - 1] == '|' || h[i].key[l - 1] == '=') ? h[i].key[l - 1] : 0;
+		snprintf(label, sizeof label, "%.*s", (int)(dir[i] ? l - 1 : l), h[i].key);
+		C2D_TextParse(&t[i], buf, label);
+		float th = 0;
+		w[i] = 0;
+		C2D_TextGetDimensions(&t[i], 0.4f, 0.4f, &w[i], &th);
+		aw[i] = dir[i] ? 12 : 0;
+		kw[i] = w[i] + aw[i] + 4 < 13 ? 13 : w[i] + aw[i] + 4;
+		total += kw[i] + 15;
+	}
+	float gap = (400 - total) / n, x = gap / 2;
+	for (int i = 0; i < n; i++) {
+		float sx = x, tx = sx + (kw[i] - w[i] - aw[i]) / 2, ax = tx + w[i] + 6, ay = y + 12;
+		C2D_DrawRectSolid(sx, y + 5, 0.65f, kw[i], 14, UI_PAPER);
+		C2D_DrawText(&t[i], C2D_WithColor, tx, y + 6, 0.7f, 0.4f, 0.4f, UI_INK);
+		if (dir[i] == '|') {
 			tri(ax, ay - 6, ax - 4, ay - 1, ax + 4, ay - 1, UI_INK, 0.7f);
 			tri(ax, ay + 6, ax - 4, ay + 1, ax + 4, ay + 1, UI_INK, 0.7f);
-		} else if (dir == '=') {
+		} else if (dir[i] == '=') {
 			tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, UI_INK, 0.7f);
 			tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, UI_INK, 0.7f);
 		}
-		uiIcon(h[i].icon, sx + kw + 2, y + 5, UI_PAPER, 0.7f);
+		uiIcon(h[i].icon, sx + kw[i] + 1, y + 5, UI_PAPER, 0.7f);
+		x += kw[i] + 15 + gap;
 	}
 }
