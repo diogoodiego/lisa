@@ -967,3 +967,9 @@ São caminhos comuns (retângulo: 4 nós; elipse: 4 cúbicas), então editam com
 qualquer traço, inclusive no modo nós. A seleção mostra a caixa com 8 alças no
 lugar dos nós. `R` vira modificador com forma ativa ou na seleção: a ação dele
 só dispara ao soltar.
+
+## Painel de propriedades
+
+Barra de espessura (2 a 64, de dois em dois porque o pincel é definido pelo
+raio) e campo que abre o teclado numérico. Sobre uma seleção, mostra e edita o
+caminho, num só passo de desfazer; o pincel volta ao que era ao fechar.

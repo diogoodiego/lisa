@@ -119,7 +119,7 @@ retângulo na área ampliada, e uma barra com os botões do modo atual.
 | L / R | desfazer / refazer |
 | B | borracha (em camada vetorial, apaga o caminho tocado); com forma ativa, preenchida ou só contorno |
 | A | ferramenta: pincel, retângulo, elipse, linha |
-| Select | paleta, com opacidade e conta-gotas |
+| Select | painel: espessura, cor, opacidade e conta-gotas |
 | Y | modo seleção (só em camada vetorial) |
 | X | conta-gotas: o próximo toque pega a cor |
 | Start | menu: salvar, exportar PNG ou SVG, tipo da camada, voltar ao início |
@@ -139,7 +139,7 @@ raster ela vira pixels.
 | Circle Pad | cursor fino |
 | D-pad | empurra 1 px |
 | L / R | espessura |
-| Select | paleta: a cor escolhida vai para o caminho |
+| Select | painel com os valores do caminho; as mudanças aparecem ao vivo |
 | X | apaga |
 | A | entra no modo nós |
 | Start | liga/desliga transformação (retângulo laranja) |

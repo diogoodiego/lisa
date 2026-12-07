@@ -9,24 +9,31 @@
 #define PK_Y   20
 #define PK_W   280
 #define PK_H   205
+#define WI_X   52       // espessura: barra e campo numerico
+#define WI_Y   28
+#define WI_W   180
+#define WI_H   20
+#define NUM_X  242
+#define NUM_W  50
+#define WI_MAXR 32
 #define SV_X   30
-#define SV_Y   35
-#define SV_SZ  120
-#define HU_X   160
-#define HU_Y   35
+#define SV_Y   56
+#define SV_SZ  100
+#define HU_X   140
+#define HU_Y   56
 #define HU_W   20
-#define HU_H   120
-#define PV_X   195
-#define PV_Y   35
+#define HU_H   100
+#define PV_X   175
+#define PV_Y   56
 #define PV_SZ  40
-#define OP_X   195      // opacidade
-#define OP_Y   95
-#define OP_W   95
+#define OP_X   175      // opacidade
+#define OP_Y   112
+#define OP_W   115
 #define OP_H   18
-#define DR_X   195      // conta-gotas
-#define DR_Y   125
+#define DR_X   228      // conta-gotas
+#define DR_Y   56
 #define DR_W   40
-#define DR_H   30
+#define DR_H   40
 #define SW_X   30
 #define SW_Y   165
 #define SW_W   30
@@ -75,35 +82,42 @@ static inline u32 c2d_of(u32 rgb)
 	return C2D_Color32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 }
 
-// Devolve true se o toque pediu o conta-gotas.
-static bool pickerTouch(int x, int y, float *h, float *s, float *v, int *opacity)
+enum { PICK_NONE, PICK_DROPPER, PICK_TYPE };    // o que o toque pediu
+
+static int pickerTouch(int x, int y, float *h, float *s, float *v, int *opacity, int *radius)
 {
-	if (x >= DR_X && x < DR_X + DR_W && y >= DR_Y && y < DR_Y + DR_H) return true;
+	if (x >= DR_X && x < DR_X + DR_W && y >= DR_Y && y < DR_Y + DR_H) return PICK_DROPPER;
+	if (x >= NUM_X && x < NUM_X + NUM_W && y >= WI_Y && y < WI_Y + WI_H) return PICK_TYPE;
+	if (x >= WI_X - 6 && x < WI_X + WI_W + 6 && y >= WI_Y - 3 && y < WI_Y + WI_H + 3) {
+		int r = 1 + ((x - WI_X) * (WI_MAXR - 1) + (WI_W - 1) / 2) / (WI_W - 1);
+		*radius = r < 1 ? 1 : r > WI_MAXR ? WI_MAXR : r;
+		return PICK_NONE;
+	}
 	if (x >= OP_X - 4 && x < OP_X + OP_W + 4 && y >= OP_Y - 4 && y < OP_Y + OP_H + 4) {
 		int o = (x - OP_X) * 255 / (OP_W - 1);
 		*opacity = o < 12 ? 12 : o > 255 ? 255 : o;     // nunca invisivel
-		return false;
+		return PICK_NONE;
 	}
 	if (x >= SV_X && x < SV_X + SV_SZ && y >= SV_Y && y < SV_Y + SV_SZ) {
 		*s = (float)(x - SV_X) / (SV_SZ - 1);
 		*v = 1.0f - (float)(y - SV_Y) / (SV_SZ - 1);
-		return false;
+		return PICK_NONE;
 	}
 	if (x >= HU_X && x < HU_X + HU_W && y >= HU_Y && y < HU_Y + HU_H) {
 		*h = 360.0f * (float)(y - HU_Y) / (HU_H - 1);
-		return false;
+		return PICK_NONE;
 	}
 	for (int i = 0; i < 16; i++) {
 		int sx = SW_X + (i % 8) * SW_W, sy = SW_Y + (i / 8) * (SW_H + 2);
 		if (x >= sx && x < sx + SW_W - 2 && y >= sy && y < sy + SW_H - 2) {
 			*h = swatch[i][0]; *s = swatch[i][1]; *v = swatch[i][2];
-			return false;
+			return PICK_NONE;
 		}
 	}
-	return false;
+	return PICK_NONE;
 }
 
-static void pickerDraw(float h, float s, float v, int opacity)
+static void pickerDraw(float h, float s, float v, int opacity, int radius)
 {
 	C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(0, 0, 0, 0x90));
 	C2D_DrawRectSolid(PK_X, PK_Y, 0.55f, PK_W, PK_H, C2D_Color32(0x28, 0x26, 0x24, 0xFF));
@@ -133,6 +147,15 @@ static void pickerDraw(float h, float s, float v, int opacity)
 	                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
 	C2D_DrawRectSolid(PV_X, PV_Y, 0.65f, PV_SZ, PV_SZ, c2d_of(hsv2rgb(h, s, v)));
 
+	// espessura: a cunha mostra o traco engrossando; o campo abre o teclado
+	u32 paper = C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF), dim = C2D_Color32(0x6A, 0x66, 0x60, 0xFF);
+	C2D_DrawLine(30, WI_Y + 5, paper, 44, WI_Y + 5, paper, 1.0f, 0.6f);
+	C2D_DrawLine(30, WI_Y + 14, paper, 44, WI_Y + 14, paper, 5.0f, 0.6f);
+	C2D_DrawTriangle(WI_X, WI_Y + 10, dim, WI_X + WI_W, WI_Y + 2, dim, WI_X + WI_W, WI_Y + 18, dim, 0.6f);
+	float kx = WI_X + (radius - 1) * (float)(WI_W - 1) / (WI_MAXR - 1);
+	C2D_DrawRectSolid(kx - 3, WI_Y, 0.65f, 6, WI_H, C2D_Color32(0xD2, 0x62, 0x2E, 0xFF));
+	C2D_DrawRectSolid(NUM_X, WI_Y, 0.6f, NUM_W, WI_H, paper);
+
 	// opacidade: do transparente ao cheio, sobre branco
 	u32 full = c2d_of(hsv2rgb(h, s, v));
 	u32 none = full & 0x00FFFFFF;
@@ -144,8 +167,8 @@ static void pickerDraw(float h, float s, float v, int opacity)
 	// conta-gotas
 	u32 ink = C2D_Color32(0x26, 0x24, 0x22, 0xFF);
 	C2D_DrawRectSolid(DR_X, DR_Y, 0.6f, DR_W, DR_H, C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
-	C2D_DrawLine(DR_X + 11, DR_Y + 23, ink, DR_X + 25, DR_Y + 9, ink, 4.0f, 0.65f);
-	C2D_DrawCircleSolid(DR_X + 27, DR_Y + 8, 0.65f, 5.0f, ink);
+	C2D_DrawLine(DR_X + 11, DR_Y + 29, ink, DR_X + 25, DR_Y + 15, ink, 4.0f, 0.65f);
+	C2D_DrawCircleSolid(DR_X + 27, DR_Y + 13, 0.65f, 5.0f, ink);
 
 	for (int i = 0; i < 16; i++) {
 		int sx = SW_X + (i % 8) * SW_W, sy = SW_Y + (i / 8) * (SW_H + 2);

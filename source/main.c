@@ -85,7 +85,12 @@ static int  idleFrames;
 
 static bool selMode;
 static int  selPath = -1;
-static bool xform, drag, armed, picked;
+static bool xform, drag, armed;
+// Painel aberto sobre uma selecao: mostra e edita o caminho (como no Figma).
+// O pincel e guardado e volta ao fechar.
+static int  pickSel = -1;
+static bool pickPushed;
+static struct { u32 rgb; float h, s, v; int op, r; } saved;
 static float dragX, dragY;
 static float curX = CANVAS_W / 2, curY = CANVAS_H / 2;
 static float vz = 1, vx, vy;      // vista da tela de baixo: zoom e canto
@@ -915,6 +920,57 @@ static void shapeCommit(void)
 	}
 }
 
+static void panelOpenSel(int pi)
+{
+	const Path *p = &layer[active].path[pi];
+	saved.rgb = brushRGB; saved.h = colH; saved.s = colS; saved.v = colV;
+	saved.op = opacity; saved.r = brushR;
+	brushRGB = p->rgba & 0xFFFFFF;
+	rgb2hsv(brushRGB, &colH, &colS, &colV);
+	opacity = 255 - (p->rgba >> 24);
+	brushR = p->width / 2 < 1 ? 1 : p->width / 2 > MAX_R ? MAX_R : p->width / 2;
+	buildMask(brushR);
+	pickSel = pi;
+	pickPushed = false;
+}
+
+static void panelApplySel(void)
+{
+	if (pickSel < 0 || pickSel >= layer[active].paths) return;
+	Path *p = &layer[active].path[pickSel];
+	u32 rgba = brushRGB | ((u32)(255 - opacity) << 24);
+	if (rgba == p->rgba && brushR * 2 == p->width) return;
+	if (!pickPushed) { undoPushNodes(pickSel); pickPushed = true; }   // um passo por abertura
+	p->rgba = rgba;
+	p->width = brushR * 2;
+	bakeLayer(active);
+	projDirty = tlPending = true;
+}
+
+static void panelCloseSel(void)
+{
+	brushRGB = saved.rgb; colH = saved.h; colS = saved.s; colV = saved.v;
+	opacity = saved.op; brushR = saved.r;
+	buildMask(brushR);
+	pickSel = -1;
+}
+
+// Digitar o valor, como no campo do Figma.
+static void panelTypeWidth(void)
+{
+	static SwkbdState kb;
+	char s[4] = "", now[4];
+	swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 2);
+	snprintf(now, sizeof now, "%d", brushR * 2);
+	swkbdSetInitialText(&kb, now);
+	swkbdSetHintText(&kb, "espessura de 2 a 64");
+	if (swkbdInputText(&kb, s, sizeof s) != SWKBD_BUTTON_CONFIRM) return;
+	int w = atoi(s);
+	if (w <= 0) return;
+	brushR = (w + 1) / 2 > MAX_R ? MAX_R : (w + 1) / 2;
+	buildMask(brushR);
+}
+
 // ------------------------------------------------- projeto: conteudo
 
 #define NODE_BYTES 13
@@ -1379,22 +1435,25 @@ int main(void)
 				if (!inside) {
 					if (kDown & KEY_TOUCH) picker = false;   // tocar fora fecha
 				} else {
-					bool wants = pickerTouch(t.px, t.py, &colH, &colS, &colV, &opacity);
-					if (wants && !selMode) {
-						picker = false; dropper = true;
-					} else if (!wants) {
-						brushRGB = hsv2rgb(colH, colS, colV);
-						eraser = false;          // escolher cor e querer pintar
-						picked = true;
+					int r = brushR;
+					int wants = pickerTouch(t.px, t.py, &colH, &colS, &colV, &opacity, &r);
+					if (wants == PICK_DROPPER) {
+						if (!selMode) { picker = false; dropper = true; }
+					} else if (wants == PICK_TYPE) {
+						if (kDown & KEY_TOUCH) panelTypeWidth();
+					} else {
+						if (r != brushR) { brushR = r; buildMask(brushR); }
+						u32 rgb = hsv2rgb(colH, colS, colV);
+						if (t.py >= SV_Y && !(t.px >= OP_X && t.py < SW_Y)) {
+							brushRGB = rgb;
+							eraser = false;      // escolher cor e querer pintar
+						}
 					}
 				}
 			}
-			// aberta a partir da selecao: ao fechar, pinta o caminho
-			if (!picker && picked && selMode && selPath >= 0 && selPath < layer[active].paths) {
-				undoPushNodes(selPath);
-				layer[active].path[selPath].rgba = brushRGB | ((u32)(255 - opacity) << 24);
-				bakeLayer(active);
-				picked = false;
+			if (pickSel >= 0) {
+				panelApplySel();                 // ao vivo, enquanto arrasta
+				if (!picker) panelCloseSel();
 			}
 		} else if (nodeMode) {
 			Layer *L = &layer[active];
@@ -1584,7 +1643,8 @@ int main(void)
 					if (p->filled) p->closed = true;
 					bakeLayer(active);
 				} else if ((kDown & KEY_SELECT) && !xform) {
-					picker = true; picked = false;
+					panelOpenSel(selPath);
+					picker = true;
 				}
 				if (kDown & KEY_X) {
 					pathDeleteUndoable(selPath);
@@ -1717,12 +1777,22 @@ int main(void)
 				C2D_DrawImageAt(layer[i].img, 312, ty, 0.3f, NULL, 0.15f, 0.15f);
 				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 370, ty + 11, UI_INK, 0.3f);
 			}
-			float br = brushR > 16 ? 16 : brushR;
+			float br = brushR;
+			if (selMode && selPath >= 0 && selPath < layer[active].paths) br = layer[active].path[selPath].width / 2.0f;
+			if (br > 16) br = 16;
 			if (tool) uiIcon(IC_RECT + tool - 1, 321, 135, UI_INK, 0.3f);
 			else if (eraser) uiIcon(IC_ERASER, 321, 135, UI_INK, 0.3f);
 			else        C2D_DrawCircleSolid(328, 142, 0.3f, br, (c2d_of(brushRGB) & 0x00FFFFFF) | ((u32)opacity << 24));
 			if (dropper) box(351, 130, 34, 24, UI_ACCENT, 0.35f);
 			C2D_DrawRectSolid(356, 134, 0.3f, 24, 16, c2d_of(brushRGB));
+			{
+				// espessura do caminho selecionado, ou do pincel
+				int w = brushR * 2;
+				if (selMode && selPath >= 0 && selPath < layer[active].paths) w = layer[active].path[selPath].width;
+				char s[4];
+				snprintf(s, sizeof s, "%d", w);
+				text(textBuf, s, 382, 133, 0.35f, UI_INK);
+			}
 			if (ref.ok) refDraw(&ref, 292.0f, 162.0f, 104.0f, 50.0f);
 
 			// desfazer: um traco por passo, na base da previa
@@ -1780,7 +1850,7 @@ int main(void)
 					pathFree(&p);
 				}
 			}
-			if (selMode || nodeMode) {
+			if ((selMode || nodeMode) && !picker && !menuOpen) {
 				const Layer *L = &layer[active];
 				clipX0 = vx; clipY0 = vy;
 				clipX1 = vx + CANVAS_W / vz; clipY1 = vy + CANVAS_H / vz;
@@ -1803,7 +1873,12 @@ int main(void)
 				C2D_DrawLine(sx - 7, sy, cc, sx + 7, sy, cc, 1.0f, 0.95f);
 				C2D_DrawLine(sx, sy - 7, cc, sx, sy + 7, cc, 1.0f, 0.95f);
 			}
-			if (picker) pickerDraw(colH, colS, colV, opacity);
+			if (picker) {
+				pickerDraw(colH, colS, colV, opacity, brushR);
+				char w[4];
+				snprintf(w, sizeof w, "%d", brushR * 2);
+				text(textBuf, w, NUM_X + (brushR < 5 ? 20 : 14), WI_Y + 2, 0.7f, UI_INK);
+			}
 			if (menuOpen) menuDraw(textBuf);
 		}
 		}
