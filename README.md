@@ -38,6 +38,45 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 /c/devkitPro/msys2/usr/bin/bash.exe -lc 'cd /c/dev/3dsilu && make'
 ```
 
+## Rodar
+
+Os comandos abaixo são para o PowerShell, na pasta do projeto. Compile antes:
+
+```powershell
+C:\devkitPro\msys2\usr\bin\bash.exe -lc 'cd /c/dev/3dsilu && make'
+```
+
+### No emulador (Azahar)
+
+```powershell
+& 'C:\Program Files\Azahar\azahar.exe' "$PWD\3dsilu.3dsx"
+```
+
+Também dá para abrir pelo Azahar em Arquivo → Carregar arquivo. A caneta é o
+mouse na tela de baixo (clique, segure e arraste).
+
+Os botões dependem do perfil em Emulação → Configurar → Controles. Com um
+perfil de teclado como este:
+
+| 3DS | A | B | X | Y | L | R | Start | Select | D-pad |
+|---|---|---|---|---|---|---|---|---|---|
+| Tecla | A | S | Z | X | Q | W | M | N | setas |
+
+Se uma tecla não responder, segure um instante em vez de só tocar.
+
+O cartão SD do emulador fica em `%APPDATA%\Azahar\sdmc\3dsilu\`.
+
+### No console
+
+Exige Luma3DS e Homebrew Launcher. Copie `3dsilu.3dsx` para a pasta `/3ds/`
+do cartão, ou envie por wi-fi: aperte Y no Homebrew Launcher e rode
+
+```powershell
+C:\devkitPro\tools\bin\3dslink.exe 3dsilu.3dsx
+```
+
+O app ainda não foi testado em um console real.
+
 ## Controles
 
 A mão direita segura a stylus, então tudo que se usa a todo momento fica à

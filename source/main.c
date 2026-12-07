@@ -547,6 +547,35 @@ static void nodeCursorTo(const Path *p, int i)
 
 // Desenha caminho, nos, alcas do no corrente e o cursor. Serve para a tela de
 // baixo (1:1) e para a lupa (ampliada), so mudando a transformacao.
+// Camada vetorial na lupa: redesenha as curvas ja ampliadas, em vez de
+// esticar os pixels assados. So os trechos que caem na janela.
+static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry,
+                           float rw, float rh, float sc, float z)
+{
+	// 0.85: o pincel assado tem borda suave, o raio visivel e menor que r
+	float r = p->width * 0.5f * 0.85f;
+	u32   c = c2d_of(p->rgba);
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
+		int   st = bezierSteps(na, nb) * 2;
+		float ax, ay;
+		bezierPoint(na, nb, 0.0f, &ax, &ay);
+		for (int k = 1; k <= st; k++) {
+			float bx, by;
+			bezierPoint(na, nb, (float)k / st, &bx, &by);
+			if (fmaxf(ax, bx) >= rx - r && fminf(ax, bx) <= rx + rw + r &&
+			    fmaxf(ay, by) >= ry - r && fminf(ay, by) <= ry + rh + r) {
+				float x0 = ox + (ax - rx) * sc, y0 = oy + (ay - ry) * sc;
+				float x1 = ox + (bx - rx) * sc, y1 = oy + (by - ry) * sc;
+				C2D_DrawLine(x0, y0, c, x1, y1, c, 2.0f * r * sc, z);
+				C2D_DrawCircleSolid(x0, y0, z, r * sc, c);   // juntas redondas
+				C2D_DrawCircleSolid(x1, y1, z, r * sc, c);
+			}
+			ax = bx; ay = by;
+		}
+	}
+}
+
 static float clipX0, clipY0, clipX1, clipY1;
 static bool inClip(float x, float y)
 {
@@ -1299,9 +1328,19 @@ int main(void)
 			                  C2D_Color32(0x20, 0x20, 0x20, 0xFF));
 			C2D_DrawRectSolid(110.0f, 25.0f, 0.15f, 165.0f, 125.0f,
 			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
-			for (int i = 0; i < NLAYERS; i++)
-				C2D_DrawImageAt(loupeImg[i], 110.0f, 25.0f, 0.2f + i * 0.02f,
-				                NULL, 165.0f / rw, 125.0f / rh);
+			// o scissor e nas coordenadas do framebuffer, que e girado
+			C2D_Flush();
+			C3D_SetScissor(GPU_SCISSOR_NORMAL, 240 - 150, 400 - 275, 240 - 25, 400 - 110);
+			for (int i = 0; i < NLAYERS; i++) {
+				float z = 0.2f + i * 0.02f;
+				if (layer[i].kind == LK_VECTOR)
+					for (int k = 0; k < layer[i].paths; k++)
+						drawPathVector(&layer[i].path[k], 110.0f, 25.0f, rx, ry, rw, rh, 165.0f / rw, z);
+				else
+					C2D_DrawImageAt(loupeImg[i], 110.0f, 25.0f, z, NULL, 165.0f / rw, 125.0f / rh);
+			}
+			C2D_Flush();
+			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
 			float cx = 110.0f + (curX - rx) * (165.0f / rw);
 			float cy = 25.0f  + (curY - ry) * (125.0f / rh);
 			u32 cc = C2D_Color32(0xFF, 0x30, 0x30, 0xFF);
