@@ -10,3 +10,9 @@ qt-config.ini.bak
 
 # exemplo copiado do devkitPro, usado só para validar o fluxo no passo 1
 spike-citro2d/
+
+# gerados por cia/build.ps1
+cia/*.png
+cia/*.wav
+cia/*.bnr
+cia/*.icn

@@ -73,6 +73,17 @@ O cartão SD do emulador fica em `%APPDATA%\Azahar\sdmc\3dsilu\`.
 
 ### No console
 
+**Instalar no menu HOME:** copie `3dsilu.cia` para o cartão SD, abra o FBI no
+console, vá em SD, escolha o arquivo e "Install and delete CIA". Para gerar o
+`.cia`, baixe `makerom` (3DSGuy/Project_CTR) e `bannertool` e rode, depois do
+`make`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ciauild.ps1 -Tools <pasta das ferramentas>
+```
+
+**Sem instalar:**
+
 Exige Luma3DS e Homebrew Launcher. Copie `3dsilu.3dsx` para a pasta `/3ds/`
 do cartão, ou envie por wi-fi: aperte Y no Homebrew Launcher e rode
 
