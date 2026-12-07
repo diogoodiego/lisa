@@ -1,12 +1,12 @@
 // Lista de elementos da camada vetorial (L + Y): marcar, agrupar, separar,
-// reordenar e apagar. Incluido por main.c depois de home.h, que traz text().
+// reordenar, bloquear e apagar. Incluido por main.c depois de home.h, que traz text().
 #pragma once
 
 #define EL_ROWS 5
 #define EL_TOP  30       // primeira linha
 #define EL_STEP 34
 #define EL_BAR  202      // barra de acoes
-#define EL_BTN  64
+#define EL_BTN  53
 #define EL_THUMB_MAX 12  // um grupo enorme nao estoura a fila da GPU
 
 // Uma linha por unidade (caminho solto ou grupo), de cima para baixo. O
@@ -57,6 +57,7 @@ static void elemClose(void)
 	elemOpen = false;
 	xform = false;
 	selPath = elN ? elUnit[elSel] : -1;
+	if (selPath >= 0 && (L->locked || L->path[selPath].locked)) selPath = -1;
 	if (selPath >= 0) {                // a vista ampliada vai ate o escolhido
 		float b[4];
 		unitBBox(L, selPath, b);
@@ -89,28 +90,42 @@ static void elemTargets(bool *mark)
 		mark[i] = any ? elMark[i] : inUnit(L, i, elUnit[elSel]);
 }
 
-enum { EA_GROUP, EA_UNGROUP, EA_UP, EA_DOWN, EA_DELETE, EA_N };
+enum { EA_GROUP, EA_UNGROUP, EA_UP, EA_DOWN, EA_LOCK, EA_DELETE, EA_N };
 
 static void elemAction(int act)
 {
 	static bool mark[PATHS_MAX];
+	const Layer *L = &layer[active];
 	if (!elN) return;
+	if (L->locked) { lockWarn("Camada bloqueada"); return; }
 	int  focus = elUnit[elSel];
 	bool ok = true;
 
 	if (act == EA_UP || act == EA_DOWN) {
+		if (L->path[focus].locked) { lockWarn("Elemento bloqueado"); return; }
 		focus = unitMove(focus, act == EA_UP ? 1 : -1);
 	} else {
 		elemTargets(mark);
-		if (act == EA_GROUP) {
+		bool locked = false, loose = false;
+		for (int i = 0; i < L->paths; i++)
+			if (mark[i]) { locked = locked || L->path[i].locked; loose = loose || !L->path[i].locked; }
+
+		if (act == EA_LOCK) {
+			ok = pathsLock(mark);
+		} else if (act == EA_DELETE && loose) {
+			for (int i = 0; i < L->paths; i++)     // o bloqueado fica
+				if (L->path[i].locked) mark[i] = false;
+			pathsDelete(mark);
+			focus = -1;                // o foco fica na mesma altura
+		} else if (locked) {
+			lockWarn("Elemento bloqueado");
+			return;
+		} else if (act == EA_GROUP) {
 			int at = pathsGroup(mark);
 			ok = at >= 0;
 			if (ok) focus = at;
-		} else if (act == EA_UNGROUP) {
-			ok = pathsUngroup(mark);
 		} else {
-			pathsDelete(mark);
-			focus = -1;                // o foco fica na mesma altura
+			ok = pathsUngroup(mark);
 		}
 	}
 	if (!ok) { flashOk = false; flashFrames = 60; return; }
@@ -131,6 +146,7 @@ static void elemInput(u32 kDown)
 	if (kDown & KEY_R)      elemAction(EA_UP);
 	if (kDown & KEY_L)      elemAction(EA_DOWN);
 	if (kDown & KEY_X)      elemAction(EA_DELETE);
+	if (kDown & (KEY_DLEFT | KEY_DRIGHT)) elemAction(EA_LOCK);
 
 	if (!(kDown & KEY_TOUCH)) return;
 	touchPosition t;
@@ -138,12 +154,20 @@ static void elemInput(u32 kDown)
 	if (t.py >= EL_BAR) {
 		elemAction(t.px / EL_BTN < EA_N ? t.px / EL_BTN : EA_N - 1);
 	} else if (t.py < EL_TOP) {
-		if (t.px >= 280) elemClose();
+		if (t.px >= 282)      elemClose();
+		else if (t.px >= 246) layerToggleLock();
 	} else {
 		int row = elScroll + (t.py - EL_TOP) / EL_STEP;
 		if (row >= elN || row >= elScroll + EL_ROWS) return;
-		if (t.px < 40)         elemToggle(row);      // a caixinha marca
-		else if (row == elSel) elemClose();          // tocar de novo escolhe
+		if (t.px < 40) {
+			elemToggle(row);                          // a caixinha marca
+		} else if (t.px >= 282) {                     // o cadeado da linha
+			static bool mark[PATHS_MAX];
+			const Layer *L = &layer[active];
+			for (int i = 0; i < L->paths; i++) mark[i] = inUnit(L, i, elUnit[row]);
+			if (L->locked) lockWarn("Camada bloqueada");
+			else           pathsLock(mark);
+		} else if (row == elSel) elemClose();          // tocar de novo escolhe
 		else                   elSel = row;
 	}
 }
@@ -177,6 +201,9 @@ static void elemDraw(C2D_TextBuf buf)
 	text(buf, s, 10, 7, 0.2f, UI_TEXT);
 	uiRound(284, 4, 30, 22, 6, UI_SURF2, 0.1f);
 	uiIcon(IC_BACK, 292, 8, UI_TEXT, 0.2f);
+	// o cadeado da camada
+	uiRound(250, 4, 30, 22, 6, L->locked ? UI_TEXT : UI_SURF2, 0.1f);
+	uiIcon(L->locked ? IC_LOCK : IC_UNLOCK, 258, 8, L->locked ? UI_BG : UI_TEXT, 0.2f);
 
 	if (!elN) text(buf, "Nenhum elemento", 98, 100, 0.2f, UI_MUTED);
 	for (int r = 0; r < EL_ROWS && elScroll + r < elN; r++) {
@@ -191,7 +218,10 @@ static void elemDraw(C2D_TextBuf buf)
 		if (L->path[a].group) snprintf(s, sizeof s, "Grupo de %d", e - a);
 		else                  snprintf(s, sizeof s, "Elemento %d", a + 1);
 		text(buf, s, 84, y + 8, 0.2f, on ? UI_TEXT : UI_MUTED);
-		if (L->path[a].group) uiIcon(IC_GROUP, 292, y + 10, UI_MUTED, 0.3f);
+		if (L->path[a].group) uiIcon(IC_GROUP, 262, y + 10, UI_MUTED, 0.3f);
+		bool lk = L->path[a].locked;
+		uiRound(286, y + 5, 26, 24, 6, lk ? UI_TEXT : UI_TRACK, 0.2f);
+		uiIcon(lk ? IC_LOCK : IC_UNLOCK, 292, y + 10, lk ? UI_BG : UI_MUTED, 0.3f);
 	}
 	// onde a lista esta, quando nao cabe inteira
 	if (elN > EL_ROWS) {
@@ -199,8 +229,16 @@ static void elemDraw(C2D_TextBuf buf)
 		C2D_DrawRectSolid(317, EL_TOP + h * elScroll / elN, 0.3f, 3, h * EL_ROWS / elN, UI_MUTED);
 	}
 
-	static const char *name[EA_N] = { "Agrupar", "Separar", "Subir", "Descer", "Apagar" };
-	static const u8    icon[EA_N] = { IC_GROUP, IC_UNGROUP, IC_ORDER, IC_LAYERS, IC_TRASH };
+	// o botao do cadeado diz o que vai fazer com o alvo
+	static bool mark[PATHS_MAX];
+	bool unlock = elN > 0;
+	if (elN) elemTargets(mark);
+	for (int i = 0; elN && i < L->paths; i++)
+		if (mark[i] && !L->path[i].locked) unlock = false;
+	const char *name[EA_N] = { "Agrupar", "Separar", "Subir", "Descer",
+	                           unlock ? "Liberar" : "Bloquear", "Apagar" };
+	const u8    icon[EA_N] = { IC_GROUP, IC_UNGROUP, IC_ORDER, IC_LAYERS,
+	                           unlock ? IC_UNLOCK : IC_LOCK, IC_TRASH };
 	C2D_DrawRectSolid(0, EL_BAR, 0.1f, CANVAS_W, CANVAS_H - EL_BAR, UI_SURF);
 	for (int i = 0; i < EA_N; i++) {
 		C2D_Text t;
@@ -208,7 +246,7 @@ static void elemDraw(C2D_TextBuf buf)
 		uiIcon(icon[i], i * EL_BTN + (EL_BTN - 14) / 2, EL_BAR + 5, UI_TEXT, 0.3f);
 		uiText(&t, i * EL_BTN + (EL_BTN - w) / 2, EL_BAR + 22, 0.3f, 0.4f, UI_MUTED);
 	}
-	if (flashFrames > 0 && !flashOk) C2D_DrawRectSolid(260, 10, 0.5f, 18, 8, UI_BAD);
+	if (flashFrames > 0 && !flashOk) C2D_DrawRectSolid(222, 11, 0.5f, 18, 8, UI_BAD);
 }
 
 // Na tela de cima: caixa em volta do que esta em foco e do que esta marcado.

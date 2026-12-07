@@ -17,6 +17,7 @@
 #include "proj.h"
 #include "vetor.h"
 #include "ui.h"
+#include "atalhos.h"
 #include <sys/stat.h>
 
 #define CANVAS_W 320
@@ -48,6 +49,7 @@ typedef struct {
 	Path      path[PATHS_MAX];
 	u16       paths;      // validos agora
 	u16       pathsHi;    // alocados (os acima de paths esperam refazer)
+	bool      locked;     // nada nela muda (menos pelo desfazer)
 } Layer;
 
 static Layer layer[NLAYERS];
@@ -283,9 +285,15 @@ static u32   undoRgba[UNDO_MAX];
 static Path *undoList[UNDO_MAX];      // PATHS_MAX entradas; vale ate undoListHi
 static u16   undoListHi[UNDO_MAX];
 
-// o grupo vai nos bits livres do byte: arquivo antigo abre igual
-static u8 pathFlags(const Path *p) { return (p->closed ? 1 : 0) | (p->filled ? 2 : 0) | (p->group << 2); }
-static void pathSetFlags(Path *p, u8 f) { p->closed = f & 1; p->filled = f & 2; p->group = f >> 2; }
+// grupo e bloqueio vao nos bits livres do byte: arquivo antigo abre igual
+static u8 pathFlags(const Path *p)
+{
+	return (p->closed ? 1 : 0) | (p->filled ? 2 : 0) | (p->group << 2) | (p->locked ? 0x80 : 0);
+}
+static void pathSetFlags(Path *p, u8 f)
+{
+	p->closed = f & 1; p->filled = f & 2; p->group = (f >> 2) & 31; p->locked = f & 0x80;
+}
 
 static void undoRelease(int i)
 {
@@ -497,7 +505,7 @@ static int pathsGroup(const bool *mark)
 {
 	Layer *L = &layer[active];
 	int n = 0, top = 0, first = -1;
-	bool used[64] = { false }, differ = false;
+	bool used[32] = { false }, differ = false;
 	for (int i = 0; i < L->paths; i++) {
 		if (!mark[i]) { used[L->path[i].group] = true; continue; }
 		if (first < 0) first = i;
@@ -505,8 +513,8 @@ static int pathsGroup(const bool *mark)
 		n++; top = i;
 	}
 	int id = 1;
-	while (id < 64 && used[id]) id++;
-	if (n < 2 || !differ || id == 64 || !undoPushList()) return -1;
+	while (id < 32 && used[id]) id++;
+	if (n < 2 || !differ || id == 32 || !undoPushList()) return -1;
 
 	static Path tmp[PATHS_MAX];
 	int w = 0, t = 0;
@@ -529,6 +537,20 @@ static bool pathsUngroup(const bool *mark)
 	if (!any || !undoPushList()) return false;
 	for (int i = 0; i < L->paths; i++)
 		if (mark[i]) L->path[i].group = 0;
+	return true;
+}
+
+// Bloqueia os marcados; se todos ja estao bloqueados, libera. Entra no
+// historico como as outras mudancas da lista.
+static bool pathsLock(const bool *mark)
+{
+	Layer *L = &layer[active];
+	bool lock = false, any = false;
+	for (int i = 0; i < L->paths; i++)
+		if (mark[i]) { any = true; lock = lock || !L->path[i].locked; }
+	if (!any || !undoPushList()) return false;
+	for (int i = 0; i < L->paths; i++)
+		if (mark[i]) L->path[i].locked = lock;
 	return true;
 }
 
@@ -1074,6 +1096,16 @@ static bool eraserSelfTest(void)
 
 static int  flashFrames;
 static bool flashOk;
+static const char *lockMsg;       // por que a acao nao aconteceu
+static int  lockFrames;
+
+static void lockWarn(const char *msg)
+{
+	lockMsg = msg;
+	lockFrames = 60;
+	flashOk = false;
+	flashFrames = 60;
+}
 
 
 // ------------------------------------------------- captura vetorial
@@ -1155,7 +1187,7 @@ static void moveEnter(void)
 	int li = active;
 	if (layer[li].kind != LK_VECTOR) {
 		li = NLAYERS - 1;
-		while (li >= 0 && layer[li].kind != LK_VECTOR) li--;
+		while (li >= 0 && (layer[li].kind != LK_VECTOR || layer[li].locked)) li--;
 	}
 	if (li < 0) li = active;
 	if (li != active) { moveFrom = active; setActive(li); }
@@ -1247,7 +1279,7 @@ static void panelTypeWidth(void)
 
 static u8 *layersSerialize(size_t *lenOut)
 {
-	size_t len = 0;
+	size_t len = 1;                 // no fim, quais camadas estao bloqueadas
 	for (int i = 0; i < NLAYERS; i++) {
 		len += 1;
 		if (layer[i].kind == LK_VECTOR) {
@@ -1289,6 +1321,9 @@ static u8 *layersSerialize(size_t *lenOut)
 			}
 		}
 	}
+	u8 locks = 0;
+	for (int i = 0; i < NLAYERS; i++) locks |= layer[i].locked << i;
+	*p++ = locks;
 	*lenOut = len;
 	return raw;
 }
@@ -1349,7 +1384,9 @@ static bool layersDeserialize(const u8 *raw, size_t len)
 	}
 
 	// daqui para baixo nao pode mais falhar
+	u8 locks = p < end ? *p : 0;       // arquivo antigo nao tem o byte
 	for (int i = 0; i < NLAYERS; i++) {
+		layer[i].locked = locks & (1 << i);
 		pathsClear(i);
 		layer[i].kind = kinds[i];     // o arquivo manda no tipo da camada
 		if (kinds[i] == LK_VECTOR) {
@@ -1503,9 +1540,9 @@ static void smoothSet(int n)
 }
 
 // ------------------------------------------------------------- menu
-enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_SMOOTH, MI_HOME, MI_N };
-#define MI_Y    18
-#define MI_STEP 34
+enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_LOCK, MI_SMOOTH, MI_CONFIG, MI_HOME, MI_N };
+#define MI_Y    12
+#define MI_STEP 28
 static bool menuOpen;
 static int  menuSel;
 
@@ -1522,7 +1559,7 @@ static bool layerEmpty(int li)
 // uma entrada de um tipo aplicada na camada de outro apagaria o desenho.
 static bool layerToggleKind(void)
 {
-	if (!layerEmpty(active)) return false;
+	if (layer[active].locked || !layerEmpty(active)) return false;
 	for (int i = 0; i < undoCount; i++) undoRelease(i);
 	undoCount = undoPos = 0;
 	pathsClear(active);
@@ -1531,15 +1568,23 @@ static bool layerToggleKind(void)
 	return true;
 }
 
+static void layerToggleLock(void)
+{
+	layer[active].locked = !layer[active].locked;
+	projDirty = true;
+}
+
 static void menuDraw(C2D_TextBuf buf)
 {
+	char lock[32];
+	snprintf(lock, sizeof lock, "%s camada %d", layer[active].locked ? "Liberar" : "Bloquear", active + 1);
 	static const char *smooth[SMOOTH_N] = {
 		"Suaviza\xC3\xA7\xC3\xA3o: n\xC3\xA3o", "Suaviza\xC3\xA7\xC3\xA3o: leve",
 		"Suaviza\xC3\xA7\xC3\xA3o: m\xC3\xA9" "dia", "Suaviza\xC3\xA7\xC3\xA3o: forte" };
 	const char *item[MI_N] = {
 		"Salvar projeto", "Exportar PNG", "Exportar SVG",
 		layer[active].kind == LK_VECTOR ? "Camada: vetor" : "Camada: raster",
-		smooth[smoothing], "Voltar ao inicio" };
+		lock, smooth[smoothing], "Atalhos", "Voltar ao inicio" };
 	C2D_DrawRectSolid(0, 0, 0.95f, CANVAS_W, CANVAS_H, UI_SCRIM);
 	uiRound(52, MI_Y - 6, 216, MI_N * MI_STEP + 8, 12, UI_SURF, 0.955f);
 	for (int i = 0; i < MI_N; i++) {
@@ -1548,34 +1593,40 @@ static void menuDraw(C2D_TextBuf buf)
 		C2D_Text t;
 		C2D_TextParse(&t, buf, item[i]);
 		uiRound(60, y, 200, MI_STEP - 4, 8, on ? UI_TEXT : UI_SURF2, 0.96f);
-		C2D_DrawText(&t, C2D_WithColor, 72, y + 6, 0.97f, 0.55f, 0.55f, on ? UI_BG : UI_TEXT);
+		C2D_DrawText(&t, C2D_WithColor, 72, y + 4, 0.97f, 0.5f, 0.5f, on ? UI_BG : UI_TEXT);
 	}
 }
 
+static void configShow(void);       // em config.h, que precisa de home.h antes
+
 #include "home.h"
 #include "elementos.h"
+#include "config.h"
 
 // Abas das ferramentas e, acima delas, a legenda da aba e do modo atual.
 static void drawBar(C2D_TextBuf buf, bool menu, bool pick)
 {
-	static const Hint pen_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O|", IC_ZOOM }, { "|", IC_SIZE },
-		{ "=", IC_LAYERS }, { "X", IC_DROPPER }, { "SEL", IC_PALETTE }, { "L+Y", IC_LIST }, { "ST", IC_MENU } };
-	static const Hint erase_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O|", IC_ZOOM }, { "|", IC_SIZE },
-		{ "=", IC_LAYERS }, { "SEL", IC_PALETTE }, { "L+Y", IC_LIST }, { "ST", IC_MENU } };
-	static const Hint shape_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O|", IC_ZOOM }, { "R", IC_LOCK }, { "|", IC_WIDTH },
-		{ "=", IC_LAYERS }, { "SEL", IC_PALETTE }, { "L+Y", IC_LIST }, { "ST", IC_MENU } };
-	static const Hint elem_[] = { { "|", IC_PREVNEXT }, { "A", IC_CHECK }, { "Y", IC_GROUP }, { "SEL", IC_UNGROUP },
-		{ "L R", IC_ORDER }, { "X", IC_TRASH }, { "B", IC_BACK } };
-	static const Hint win_[] = { { "=", IC_PREVNEXT }, { "|", IC_FILL }, { "A", IC_CHECK }, { "B", IC_BACK } };
-	static const Hint sel_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O|", IC_ZOOM }, { "L+Y", IC_LIST },
-		{ "L R", IC_WIDTH }, { "SEL", IC_PALETTE }, { "X", IC_TRASH }, { "A", IC_NODES }, { "ST", IC_ROTATE } };
-	static const Hint xf_[] = { { "=", IC_ROTATE }, { "|", IC_ZOOM }, { "L R", IC_ORDER },
-		{ "SEL", IC_FILL }, { "ST", IC_CHECK } };
-	static const Hint node_[] = { { "L+<", IC_UNDO }, { "L+>", IC_REDO }, { "O|", IC_ZOOM }, { "L R", IC_PREVNEXT }, { "A", IC_GRAB }, { "Y", IC_CURVE },
-		{ "X", IC_TRASH }, { "SEL", IC_PLUS }, { "ST", IC_LOOP }, { "B", IC_BACK } };
-	static const Hint menu_[] = { { "|", IC_PAN }, { "A", IC_CHECK }, { "B", IC_BACK } };
-	static const Hint pick_[] = { { "SEL", IC_CHECK } };
-#define L_(a) uiLegend(buf, a, sizeof a / sizeof a[0], UI_HINT_Y, UI_HINT_H)
+#define UNDO_ H1(ATL_UNDO, IC_UNDO), H1(ATL_REDO, IC_REDO), HF("O|", IC_ZOOM)
+	static const HintDef pen_[] = { UNDO_, H2(ATL_BIG, ATL_SMALL, IC_SIZE), H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS),
+		H1(ATL_PEN, IC_DROPPER), H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
+	static const HintDef erase_[] = { UNDO_, H2(ATL_BIG, ATL_SMALL, IC_SIZE), H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS),
+		H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
+	static const HintDef shape_[] = { UNDO_, H1(ATL_HOLD, IC_LOCK), H2(ATL_BIG, ATL_SMALL, IC_WIDTH),
+		H2(ATL_LPREV, ATL_LNEXT, IC_LAYERS), H1(ATL_PANEL, IC_PALETTE), H1(ATL_ELEMS, IC_LIST), H1(ATL_MENU, IC_MENU) };
+	static const HintDef elem_[] = { HF("|", IC_PREVNEXT), H1(ATL_MARK, IC_CHECK), H1(ATL_GROUP, IC_GROUP),
+		H1(ATL_UNGROUP, IC_UNGROUP), H2(ATL_BELOW, ATL_ABOVE, IC_ORDER), H1(ATL_LOCK, IC_LOCK),
+		H1(ATL_DEL, IC_TRASH), H1(ATL_BACK, IC_BACK) };
+	static const HintDef win_[] = { HF("=", IC_PREVNEXT), HF("|", IC_FILL), HF("A", IC_CHECK), HF("B", IC_BACK) };
+	static const HintDef sel_[] = { UNDO_, H1(ATL_ELEMS, IC_LIST), H2(ATL_THIN, ATL_THICK, IC_WIDTH),
+		H1(ATL_PANEL, IC_PALETTE), H1(ATL_DEL, IC_TRASH), H1(ATL_NODES, IC_NODES), H1(ATL_XFORM, IC_ROTATE) };
+	static const HintDef xf_[] = { HF("=", IC_ROTATE), HF("|", IC_ZOOM), H2(ATL_BELOW, ATL_ABOVE, IC_ORDER),
+		H1(ATL_FILL, IC_FILL), H1(ATL_XFORM, IC_CHECK) };
+	static const HintDef node_[] = { UNDO_, H2(ATL_NPREV, ATL_NNEXT, IC_PREVNEXT), H1(ATL_GRAB, IC_GRAB),
+		H1(ATL_CURVE, IC_CURVE), H1(ATL_DEL, IC_TRASH), H1(ATL_INSERT, IC_PLUS), H1(ATL_CLOSE, IC_LOOP),
+		H1(ATL_BACK, IC_BACK) };
+	static const HintDef menu_[] = { HF("|", IC_PAN), HF("A", IC_CHECK), HF("B", IC_BACK) };
+	static const HintDef pick_[] = { H1(ATL_PANEL, IC_CHECK) };
+#define L_(a) bindLegend(buf, a, sizeof a / sizeof a[0], UI_HINT_Y, UI_HINT_H)
 	if      (menu)     L_(menu_);
 	else if (pick)     L_(pick_);
 	else if (shapeWin) L_(win_);
@@ -1586,16 +1637,23 @@ static void drawBar(C2D_TextBuf buf, bool menu, bool pick)
 	else if (eraser)   L_(erase_);
 	else               L_(pen_);
 #undef L_
+#undef UNDO_
 
 	int drawTab = tool ? TAB_SHAPES : eraser ? TAB_ERASE : TAB_PEN;
 	int tab = (selMode || nodeMode) ? TAB_MOVE : shapeWin ? TAB_SHAPES : drawTab;
 	const char *key[TAB_N] = { NULL };
+	char name[TAB_N][12];
 	if (!menu && !pick && !shapeWin && !nodeMode && !elemOpen) {
-		key[TAB_MOVE] = "Y";
+		int act[TAB_N] = { ATL_MOVE, -1, -1, -1 };
 		if (selMode) {
-			key[drawTab] = "B";          // sair do mover volta para onde estava
+			act[drawTab] = ATL_BACK;      // sair do mover volta para onde estava
 		} else {
-			key[TAB_PEN] = "X"; key[TAB_ERASE] = "B"; key[TAB_SHAPES] = "A";
+			act[TAB_PEN] = ATL_PEN; act[TAB_ERASE] = ATL_ERASE; act[TAB_SHAPES] = ATL_SHAPES;
+		}
+		for (int i = 0; i < TAB_N; i++) {
+			if (act[i] < 0) continue;
+			bindLabel(act[i], name[i], sizeof name[i]);
+			if (name[i][0]) key[i] = name[i];
 		}
 	}
 	uiTabs(buf, tab, key);
@@ -1652,6 +1710,7 @@ int main(void)
 	projDirty = false;        // os autotestes mexem no desfazer, nao no desenho
 	busyRT = bot;             // daqui em diante o trabalho demorado mostra spinner
 	smoothLoad();
+	bindLoad();
 
 	if (!healthy)
 		for (int y = 0; y < CANVAS_H; y++)
@@ -1676,34 +1735,44 @@ int main(void)
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
 
-		if (atHome) {
+		if (configOpen) {
+			configInput(kDown, kHeld, kUp);
+			kDown = kHeld = kUp = 0;
+			pen = 3;                       // o toque que fechou a tela nao desenha
+		} else if (atHome) {
 			bool open = false;
 			if (!homeInput(kDown, &open)) break;
 			if (open) { atHome = false; pen = 3; idleFrames = 0; }
 			kDown = kHeld = kUp = 0;       // nada vaza para o editor
 		}
 
+		// um botao apertado numa janela e solto depois nao conta como toque curto
+		if (atHome || configOpen || menuOpen || picker || shapeWin) rUsed = zoomUsed = true;
 		// L tambem e modificador do zoom: a acao dele so dispara ao soltar
-		if (!atHome && !menuOpen && !picker && !shapeWin) {
-			int step = ((kDown & KEY_ZR) ? 1 : 0) - ((kDown & KEY_ZL) ? 1 : 0);
+		if (!atHome && !configOpen && !menuOpen && !picker && !shapeWin) {
+			int step = ((kDown & KEY_ZR) && !bindUses(KEY_ZR) ? 1 : 0) -
+			           ((kDown & KEY_ZL) && !bindUses(KEY_ZL) ? 1 : 0);
 			if (kDown & KEY_L) zoomUsed = false;
-			int undoReq = 0;             // desfazer e refazer so em combinacao
+			u32 chord = 0;                       // botoes apertados com o L seguro
 			if (kHeld & KEY_L) {
-				if (kDown & KEY_DUP)    step = 1;
-				if (kDown & KEY_DDOWN)  step = -1;
-				if (kDown & KEY_DLEFT)  undoReq = -1;
-				if (kDown & KEY_DRIGHT) undoReq = 1;
-				if (step || undoReq) zoomUsed = true;
-				// L + Y: lista de elementos
-				if ((kDown & KEY_Y) && healthy && !elemOpen && pen != 2 && pen != 4 && !drag && !panning) {
-					zoomUsed = true;
-					elemShow();
-					pen = 3;
-				}
-				// na lista recem-aberta o Y do atalho ja foi consumido: nao agrupa
-				kDown &= ~(KEY_L | KEY_Y | KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
-				} else if ((kUp & KEY_L) && !zoomUsed) {
+				chord = kDown & BINDABLE & ~KEY_L;
+				if (chord) zoomUsed = true;
+				kDown &= ~BINDABLE;
+			} else if ((kUp & KEY_L) && !zoomUsed) {
 				kDown |= KEY_L;
+			}
+			int undoReq = bindFired(ATL_UNDO, kDown, chord) ? -1 : bindFired(ATL_REDO, kDown, chord) ? 1 : 0;
+			if (bindFired(ATL_ZIN, kDown, chord))  step = 1;
+			if (bindFired(ATL_ZOUT, kDown, chord)) step = -1;
+			if (bindFired(ATL_ELEMS, kDown, chord) && healthy && !elemOpen &&
+			    pen != 2 && pen != 4 && !drag && !panning) {
+				elemShow();
+				pen = 3;
+			}
+			// o que ja foi usado aqui nao chega ao modo (nem a lista recem-aberta)
+			for (int a = ATL_UNDO; a <= ATL_ELEMS; a++) {
+				if (atalho[a].l) chord &= ~atalho[a].keys;
+				else           kDown &= ~atalho[a].keys;
 			}
 			if (!panning && !elemOpen && (kHeld & KEY_L) && (kDown & KEY_TOUCH) && pen != 2 && pen != 4 && !drag) {
 				touchPosition t;
@@ -1724,24 +1793,30 @@ int main(void)
 				kDown &= ~KEY_TOUCH; kHeld &= ~KEY_TOUCH; kUp &= ~KEY_TOUCH;
 				zoomUsed = true;                // soltar o L nao desfaz
 			}
-			if ((tool && !selMode && !nodeMode) || (selMode && !xform)) {
-				if (kDown & KEY_R) rUsed = false;
-				if (kHeld & KEY_R) kDown &= ~KEY_R;
-				else if ((kUp & KEY_R) && !rUsed) kDown |= KEY_R;
+			// o botao de travar, segurado, nao dispara; um toque curto dispara
+			u32 lockKey = atalho[ATL_HOLD].keys;
+			if (lockKey && ((tool && !selMode && !nodeMode) || (selMode && !xform))) {
+				if (kDown & lockKey) rUsed = false;
+				if (kHeld & lockKey) kDown &= ~lockKey;
+				else if ((kUp & lockKey) && !rUsed) kDown |= lockKey;
 			}
+			kDown = bindMap(elemOpen ? CX_LIST : nodeMode ? CX_NODE :
+			                selMode ? (xform ? CX_XFORM : CX_MOVE) : CX_DRAW, kDown, chord);
 			if (undoReq && healthy && pen != 2 && pen != 4 && !drag && !panning) {
 				grabbed = GRAB_NONE;
 				if (undoReq < 0) undoDo();
 				else             undoRedo();
 				// a edicao em curso tem que enxergar o resultado
 				Layer *L = &layer[active];
-				if (nodeMode && selPath >= 0 && selPath < L->paths) {
+				bool lost = selPath >= L->paths ||
+				            (selPath >= 0 && (L->locked || L->path[selPath].locked));
+				if (nodeMode && selPath >= 0 && !lost) {
 					if (nodeIdx >= L->path[selPath].count) nodeIdx = L->path[selPath].count - 1;
 					editBaseBuild();
 				} else if (nodeMode) {
 					nodeMode = false; selMode = true; selPath = -1; nodeIdx = -1;
 					bakeLayer(active);
-				} else if (selMode && selPath >= L->paths) {
+				} else if (selMode && lost) {
 					selPath = -1;
 				}
 				if (elemOpen) elemRebuild(-1);
@@ -1804,7 +1879,8 @@ int main(void)
 			if (kDown & KEY_DUP)   menuSel = (menuSel + MI_N - 1) % MI_N;
 			if (kDown & KEY_DDOWN) menuSel = (menuSel + 1) % MI_N;
 			if (kDown & KEY_A)     pick = menuSel;
-			if (kDown & (KEY_B | KEY_START)) menuOpen = false;
+			if ((kDown & (KEY_B | KEY_START)) ||
+			    bindNow(ATL_MENU, kDown & ~(KEY_A | DPAD), kHeld)) menuOpen = false;
 			if (kDown & KEY_TOUCH) {
 				touchPosition t;
 				hidTouchRead(&t);
@@ -1818,6 +1894,12 @@ int main(void)
 			if (menuSel == MI_SMOOTH && (kDown & KEY_DRIGHT)) smoothSet(smoothing + 1);
 			if (pick == MI_SMOOTH) {
 				smoothSet(smoothing + 1);
+			} else if (pick == MI_LOCK) {
+				layerToggleLock();
+				menuOpen = false;
+			} else if (pick == MI_CONFIG) {
+				menuOpen = false;
+				configShow();
 			} else if (pick == MI_HOME) {
 				if (projDirty && !projDoSave()) { flashOk = false; flashFrames = 90; menuOpen = false; }
 				else { atHome = true; menuOpen = false; filesRefresh(curName); }
@@ -1830,7 +1912,7 @@ int main(void)
 			}
 			pen = 3;                      // o toque que fechou o menu nao desenha
 		} else if (picker) {
-			if (kDown & KEY_SELECT) picker = false;
+			if ((kDown & KEY_SELECT) || bindNow(ATL_PANEL, kDown, kHeld)) picker = false;
 			if (kHeld & KEY_TOUCH) {
 				touchPosition t;
 				hidTouchRead(&t);
@@ -2023,7 +2105,7 @@ int main(void)
 					float ax = rzBox[0] + w * (1 - HX[rz]), ay = rzBox[1] + h * (1 - HY[rz]);
 					float kx = (HX[rz] != .5f && w >= 1) ? (rzBox[0] + w * HX[rz] + mx - ax) / (rzBox[0] + w * HX[rz] - ax) : 1;
 					float ky = (HY[rz] != .5f && h >= 1) ? (rzBox[1] + h * HY[rz] + my - ay) / (rzBox[1] + h * HY[rz] - ay) : 1;
-					if (kHeld & KEY_R) {                        // mantem a proporcao
+					if (kHeld & atalho[ATL_HOLD].keys) {           // mantem a proporcao
 						float k = HX[rz] == .5f ? ky : HY[rz] == .5f ? kx : fabsf(kx) > fabsf(ky) ? kx : ky;
 						kx = ky = k;
 						rUsed = true;
@@ -2045,7 +2127,7 @@ int main(void)
 			// arrastar escolhe o que estava embaixo (ou nada).
 			if (selPath >= L->paths) selPath = -1;
 			if (kDown & KEY_TOUCH) {
-				int  hit = pathPick(L->path, L->paths, tx, ty, 4.0f / vz);
+				int  hit = pathPick(L->path, L->locked ? 0 : L->paths, tx, ty, 4.0f / vz);
 				bool onSel = hit >= 0 && selPath >= 0 && inUnit(L, hit, selPath);
 				retap = onSel ? hit : -1;
 				armed = selMode && rz < 0 && onSel;
@@ -2181,6 +2263,9 @@ int main(void)
 						dropper = false;
 						pen = 3;                 // o resto do toque nao pinta
 					}
+				} else if (layer[active].locked) {
+					lockWarn("Camada bloqueada");
+					pen = 3;
 				} else if (tool) {
 					float x = vx + t.px / vz, y = vy + t.py / vz;
 					if (pen == 0) {
@@ -2188,7 +2273,7 @@ int main(void)
 					} else {
 						if (pen == 1) { sx0 = x; sy0 = y; pen = 4; }
 						sx1 = x; sy1 = y;
-						if (kHeld & KEY_R) { shapeLock(tool, sx0, sy0, &sx1, &sy1); rUsed = true; }
+						if (kHeld & atalho[ATL_HOLD].keys) { shapeLock(tool, sx0, sy0, &sx1, &sy1); rUsed = true; }
 					}
 				} else if (eraser && layer[active].kind == LK_VECTOR) {
 					// borracha em vetor apaga o caminho inteiro sob a caneta;
@@ -2251,7 +2336,9 @@ int main(void)
 		C2D_TargetClear(top, UI_BG);
 		C2D_SceneBegin(top);
 
-		if (atHome) {
+		if (configOpen) {
+			configDrawTop(textBuf);
+		} else if (atHome) {
 			homeDrawTop(textBuf);
 			if (flashFrames > 0) C2D_DrawRectSolid(372, 4, 0.5f, 20, 8, UI_BAD);
 		} else {
@@ -2275,6 +2362,10 @@ int main(void)
 				C2D_DrawRectSolid(274, ty, 0.2f, 48, 36, UI_WHITE);
 				C2D_DrawImageAt(layer[i].img, 274, ty, 0.3f, NULL, 0.15f, 0.15f);
 				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 331, ty + 11, UI_MUTED, 0.3f);
+				if (layer[i].locked) {
+					uiRound(304, ty + 18, 16, 16, 4, UI_SURF, 0.35f);
+					uiIcon(IC_LOCK, 305, ty + 19, UI_TEXT, 0.4f);
+				}
 			}
 			float br = brushR;
 			if (selMode && selPath >= 0 && selPath < layer[active].paths) br = layer[active].path[selPath].width / 2.0f;
@@ -2327,6 +2418,11 @@ int main(void)
 				text(textBuf, s, 9, 171, 0.58f, UI_TEXT);
 				uiIcon(IC_PAN, 75, 172, UI_TEXT, 0.58f);
 			}
+			if (lockFrames > 0) {
+				lockFrames--;
+				uiRound(56, 6, 152, 20, 6, UI_SURF, 0.56f);
+				text(textBuf, lockMsg, 66, 8, 0.59f, UI_TEXT);
+			}
 			drawBar(textBuf, menuOpen, picker);
 		}
 		if (flashFrames > 0) flashFrames--;
@@ -2336,13 +2432,15 @@ int main(void)
 		// ou o cursor andarem, o quadro anterior continua na tela.
 		bool moved = vx != seen[0] || vy != seen[1] || curX != seen[2] || curY != seen[3] || vz != seen[4];
 		seen[0] = vx; seen[1] = vy; seen[2] = curX; seen[3] = curY; seen[4] = vz;
-		if (atHome || vz <= 1 || moved || busyShown || (hidKeysHeld() | hidKeysUp())) still = 0;
+		if (atHome || configOpen || vz <= 1 || moved || busyShown || (hidKeysHeld() | hidKeysUp())) still = 0;
 		else if (still < 100) still++;
 		busyShown = false;
 		if (still < 4) {
 		C2D_TargetClear(bot, UI_BG);
 		C2D_SceneBegin(bot);
-		if (atHome) {
+		if (configOpen) {
+			configDraw(textBuf);
+		} else if (atHome) {
 			if (!playFile) homeDrawBottom(textBuf);
 		} else if (elemOpen) {
 			elemDraw(textBuf);

@@ -19,7 +19,7 @@ enum {
 	IC_CURVE, IC_LOOP, IC_GRAB, IC_WIDTH, IC_ORDER, IC_BACK, IC_CHECK,
 	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER,
 	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK,     // as tres formas ficam juntas
-	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP
+	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP, IC_UNLOCK, IC_GEAR
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -94,6 +94,9 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 	case IC_LIST: for (int i = 0; i < 3; i++) { C2D_DrawRectSolid(x+1,y+2+i*4,z,2,2,c); ln(x+5,y+3+i*4,x+13,y+3+i*4,c,z); } break;
 	case IC_GROUP: box(x+1,y+1,12,12,c,z); C2D_DrawRectSolid(x+3,y+3,z,5,5,c); C2D_DrawRectSolid(x+7,y+7,z,4,4,c); break;
 	case IC_UNGROUP: box(x+1,y+1,6,6,c,z); box(x+8,y+8,5,5,c,z); break;
+	case IC_UNLOCK: box(x+1,y+6,9,7,c,z); ln(x+7,y+6,x+7,y+1,c,z); ln(x+7,y+1,x+13,y+1,c,z); ln(x+13,y+1,x+13,y+5,c,z); break;
+	case IC_GEAR: for (int i = 0; i < 3; i++) { ln(x+1,y+3+i*4,x+13,y+3+i*4,c,z);
+		C2D_DrawRectSolid(x+(i == 1 ? 3 : 8),y+1+i*4,z,3,5,c); } break;
 	default: break;
 	}
 }
@@ -140,6 +143,43 @@ static void uiText(const C2D_Text *t, float x, float y, float z, float sc, u32 c
 	C2D_DrawText(t, C2D_WithColor, x, y, z, sc, sc, c);
 }
 
+// Nome de um botao numa pastilha de 14 de altura. A fonte nao tem setas: o
+// ultimo caractere pede o desenho ('|' cima/baixo, '=' lados, '<' '>' '^' '_').
+// Devolve a largura; com draw falso so mede. bg 0 nao pinta o fundo.
+static float uiKey(C2D_TextBuf buf, const char *key, float x, float y, float z, u32 bg, u32 fg, bool draw)
+{
+	char     label[16];
+	size_t   l = strlen(key);
+	char     dir = l && strchr("|=<>^_", key[l - 1]) ? key[l - 1] : 0;
+	C2D_Text t;
+	snprintf(label, sizeof label, "%.*s", (int)(dir ? l - 1 : l), key);
+	float w  = uiTextW(buf, &t, label, 0.4f);
+	float aw = !dir ? 0 : (dir == '|' || dir == '=') ? 12 : 8;
+	float kw = w + aw + 4 < 14 ? 14 : w + aw + 4;
+	if (!draw) return kw;
+
+	float tx = x + (kw - w - aw) / 2, ax = tx + w + 6, ay = y + 7;
+	if (bg) uiRound(x, y, kw, 14, 4, bg, z);
+	uiText(&t, tx, y + 1, z + 0.05f, 0.4f, fg);
+	z += 0.05f;
+	if (dir == '|') {
+		tri(ax, ay - 6, ax - 4, ay - 1, ax + 4, ay - 1, fg, z);
+		tri(ax, ay + 6, ax - 4, ay + 1, ax + 4, ay + 1, fg, z);
+	} else if (dir == '=') {
+		tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, fg, z);
+		tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, fg, z);
+	} else if (dir == '<') {
+		tri(ax - 5, ay, ax, ay - 4, ax, ay + 4, fg, z);
+	} else if (dir == '>') {
+		tri(ax, ay, ax - 5, ay - 4, ax - 5, ay + 4, fg, z);
+	} else if (dir == '^') {
+		tri(ax - 2, ay - 4, ax - 6, ay + 2, ax + 2, ay + 2, fg, z);
+	} else if (dir == '_') {
+		tri(ax - 2, ay + 4, ax - 6, ay - 2, ax + 2, ay - 2, fg, z);
+	}
+	return kw;
+}
+
 // ------------------------------------------------------------------- abas
 //
 // A tela de cima nao tem toque: cada aba mostra o botao que leva ate ela.
@@ -160,13 +200,13 @@ static void uiTabs(C2D_TextBuf buf, int active, const char *const key[TAB_N])
 		u32   fg = on ? UI_TEXT : UI_MUTED;
 		if (on) uiRound(x + 3, y + 2, tw - 6, UI_TAB_H - 4, 6, UI_SURF2, 0.62f);
 
-		C2D_Text t, k;
+		C2D_Text t;
 		float w  = uiTextW(buf, &t, label[i], 0.45f);
-		float kw = key[i] ? uiTextW(buf, &k, key[i], 0.38f) : 0;
+		float kw = key[i] ? uiKey(buf, key[i], 0, 0, 0, 0, 0, false) : 0;
 		float cx = x + (tw - (19 + w + (key[i] ? 6 + kw : 0))) / 2;
 		uiIcon(icon[i], cx, y + 4, fg, 0.7f);
 		uiText(&t, cx + 19, y + 4, 0.7f, 0.45f, fg);
-		if (key[i]) uiText(&k, cx + 19 + w + 6, y + 6, 0.7f, 0.38f, UI_MUTED);
+		if (key[i]) uiKey(buf, key[i], cx + 19 + w + 6, y + 4, 0.65f, 0, UI_MUTED, true);
 	}
 }
 
@@ -178,40 +218,18 @@ typedef struct { const char *key; u8 icon; } Hint;
 static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y, float height)
 {
 	C2D_DrawRectSolid(0, y, 0.6f, 400, height, UI_BG);
-	C2D_Text t[12];
-	float    w[12], aw[12], kw[12], total = 0;
-	char     dir[12];
-	float    top = y + (height - 14) / 2;
+	float kw[12], total = 0;
+	float top = y + (height - 14) / 2;
 	if (n > 12) n = 12;
 	// mede tudo antes: a sobra vira espaco igual entre os itens
 	for (int i = 0; i < n; i++) {
-		// '|' no fim = D-pad cima/baixo, '=' = esquerda/direita (a fonte nao tem setas)
-		char   label[8];
-		size_t l = strlen(h[i].key);
-		dir[i] = strchr("|=<>", h[i].key[l - 1]) ? h[i].key[l - 1] : 0;
-		snprintf(label, sizeof label, "%.*s", (int)(dir[i] ? l - 1 : l), h[i].key);
-		w[i] = uiTextW(buf, &t[i], label, 0.4f);
-		aw[i] = !dir[i] ? 0 : (dir[i] == '<' || dir[i] == '>') ? 7 : 12;
-		kw[i] = w[i] + aw[i] + 4 < 14 ? 14 : w[i] + aw[i] + 4;
+		kw[i] = uiKey(buf, h[i].key, 0, 0, 0, 0, 0, false);
 		total += kw[i] + 16;
 	}
 	float gap = (400 - total) / n, x = gap / 2;
 	for (int i = 0; i < n; i++) {
-		float sx = x, tx = sx + (kw[i] - w[i] - aw[i]) / 2, ax = tx + w[i] + 6, ay = top + 7;
-		uiRound(sx, top, kw[i], 14, 4, UI_SURF2, 0.65f);
-		uiText(&t[i], tx, top + 1, 0.7f, 0.4f, UI_TEXT);
-		if (dir[i] == '|') {
-			tri(ax, ay - 6, ax - 4, ay - 1, ax + 4, ay - 1, UI_TEXT, 0.7f);
-			tri(ax, ay + 6, ax - 4, ay + 1, ax + 4, ay + 1, UI_TEXT, 0.7f);
-		} else if (dir[i] == '=') {
-			tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, UI_TEXT, 0.7f);
-			tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, UI_TEXT, 0.7f);
-		} else if (dir[i] == '<') {
-			tri(ax - 5, ay, ax, ay - 4, ax, ay + 4, UI_TEXT, 0.7f);
-		} else if (dir[i] == '>') {
-			tri(ax, ay, ax - 5, ay - 4, ax - 5, ay + 4, UI_TEXT, 0.7f);
-		}
-		uiIcon(h[i].icon, sx + kw[i] + 2, top, UI_MUTED, 0.7f);
+		uiKey(buf, h[i].key, x, top, 0.65f, UI_SURF2, UI_TEXT, true);
+		uiIcon(h[i].icon, x + kw[i] + 2, top, UI_MUTED, 0.7f);
 		x += kw[i] + 16 + gap;
 	}
 }

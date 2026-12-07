@@ -16,6 +16,8 @@ falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roa
   spinner quando reassar os caminhos demora
 - Suavização de traço em quatro níveis e anel mostrando a espessura sob a caneta
 - Lista de elementos com agrupamento, ordem e exclusão
+- Bloqueio de camadas e de elementos, gravado com o desenho
+- Atalhos configuráveis, gravados no cartão
 - Camada vetorial: o traço vira caminho Bézier, com seleção e edição de nós
 - Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
@@ -118,7 +120,33 @@ O app ainda não foi testado em um console real.
 ## Controles
 
 A mão direita segura a stylus, então tudo que se usa a todo momento fica à
-esquerda.
+esquerda. Os botões abaixo são os padrões; dá para trocar em [Atalhos](#atalhos).
+
+### Atalhos
+
+A tela abre pela engrenagem da tela inicial (ou `B` nela) e pelo item
+**Atalhos** do menu do editor. As abas Geral, Desenho, Mover, Nós, Lista e
+Início listam cada função com o botão dela. Toque numa função (ou `A`) e
+aperte o botão novo; segure `L` junto para um `L` + botão. Toque na tela
+cancela. As legendas e as abas da tela de cima passam a mostrar a sua escolha.
+
+| Na tela de atalhos | Ação |
+|---|---|
+| L / R | troca de aba |
+| D-pad | escolhe a função |
+| X | deixa a função sem atalho |
+| Y (duas vezes) | restaura os padrões |
+| B / Start | volta |
+
+- Se o botão já é de outra função do mesmo modo, as duas trocam. Quando a outra
+  não pode ficar com o antigo, fica sem atalho, e a tela avisa. Se várias usam
+  o botão e alguma ficaria sem nada, a troca é recusada: libere antes.
+- **Menu** e **Voltar** sempre têm um botão.
+- Fixos: Circle Pad (zoom), `L` + toque (mover a vista), o D-pad que empurra o
+  selecionado e anda nas listas, e `A`/`B`/D-pad dentro de menus e janelas.
+  `ZL`/`ZR` dão zoom enquanto nenhuma função os usa.
+- A escolha fica em `sdmc:/3dsilu/atalhos.cfg`; apagar o arquivo volta ao
+  padrão.
 
 ### Tela inicial
 
@@ -134,6 +162,7 @@ cima; toque de novo para abrir.
 | X | apagar (pede confirmação) |
 | R | time-lapse (A pausa, B sai) |
 | Start | fechar o app |
+| B | atalhos (também na engrenagem) |
 
 Desenho novo: toque em **Raster** (pixels) ou **Vetor** (curvas editáveis), ou
 use D-pad ←/→ e `A`; `B` cancela. A escolha vale para as três camadas, e o menu
@@ -183,7 +212,7 @@ mexe no histórico.
 | Y | mover |
 | X | pincel; já no pincel, conta-gotas: o próximo toque pega a cor |
 | L + Y | lista de elementos |
-| Start | menu: salvar, exportar PNG ou SVG, tipo da camada, suavização, voltar ao início |
+| Start | menu: salvar, exportar PNG ou SVG, tipo e bloqueio da camada, suavização, atalhos, voltar ao início |
 
 Enquanto a caneta aperta o canvas, um anel mostra a espessura do traço no
 tamanho em que ele sai (acompanha o zoom).
@@ -234,9 +263,10 @@ está marcado (verde).
 
 | Botão | Ação |
 |---|---|
-| Touch | na caixinha marca; na linha põe em foco; tocar de novo escolhe e fecha |
+| Touch | na caixinha marca; na linha põe em foco; tocar de novo escolhe e fecha; o cadeado bloqueia |
 | D-pad ↑/↓ | muda o foco |
 | A | marca / desmarca |
+| D-pad ←/→ | bloqueia / libera os marcados (sem marcados, o em foco) |
 | Y | agrupa os marcados |
 | Select | desagrupa |
 | R / L | sobe / desce o elemento em foco |
@@ -249,6 +279,20 @@ elemento só no modo mover: move, redimensiona, gira, muda de cor e espessura e
 é apagado junto. Tocar de novo num grupo selecionado edita o traço tocado. A
 borracha continua apagando um traço por vez, mesmo dentro de um grupo. Não há
 grupo dentro de grupo: agrupar um grupo com outros junta tudo num só.
+
+### Bloqueio
+
+**Camada:** no menu (`Start`), "Bloquear camada N", ou no cadeado do alto da
+lista de elementos. Nela não se desenha, apaga, move nem muda o tipo; o Mover
+só anda pela vista. A miniatura na tela de cima ganha um cadeado.
+
+**Elemento:** o cadeado da linha na lista, o botão "Bloquear" da barra ou D-pad
+←/→. O toque no canvas passa por ele: não é selecionado, arrastado nem apagado,
+e a lista não o agrupa, reordena ou apaga. Um grupo bloqueia inteiro.
+
+O desfazer continua valendo: bloquear um elemento é um passo do histórico, e
+desfazer também age numa camada bloqueada (o bloqueio dela não entra no
+histórico).
 
 ### Modo nós
 
@@ -283,3 +327,4 @@ No cartão SD, em `sdmc:/3dsilu/`:
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
 - `referencia.png` — se existir, aparece na tela de cima
+- `atalhos.cfg` e `suavizacao.cfg` — as suas escolhas
