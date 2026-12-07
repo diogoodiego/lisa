@@ -4,8 +4,8 @@ App de ilustração para Nintendo 3DS (homebrew). Camadas raster e vetoriais,
 com a tela de baixo inteira dedicada ao desenho e toda a interface na tela de
 cima.
 
-**Em construção.** O MVP raster está funcionando; a parte vetorial está no
-meio. O que falta, com detalhe, está no [roadmap](MVP.md#roadmap).
+**Em construção.** O MVP raster e o vetorial estão funcionando no emulador;
+falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roadmap).
 
 ## O que já funciona
 
@@ -16,6 +16,7 @@ meio. O que falta, com detalhe, está no [roadmap](MVP.md#roadmap).
 - Camada vetorial: o traço vira caminho Bézier, com seleção e edição de nós
 - Lupa de 4× na tela de cima enquanto se seleciona ou edita nós
 - Imagem de referência carregada do cartão
+- Preenchimento de caminhos e exportação SVG (só as camadas vetoriais)
 - Exportar PNG, salvar projeto com autosave e gravação atômica
 
 ## Requisitos
@@ -90,12 +91,12 @@ esquerda.
 | D-pad ↑/↓ | tamanho do pincel |
 | D-pad ←/→ | trocar de camada |
 | L / R | desfazer / refazer |
-| B | borracha |
+| B | borracha (em camada vetorial, apaga o caminho tocado) |
 | Select | paleta |
 | Y | modo seleção (só em camada vetorial) |
 | A | salvar projeto |
 | X | exportar PNG |
-| Start | sair |
+| Start | menu: salvar, exportar PNG ou SVG, tipo da camada, sair |
 
 ### Modo seleção
 
@@ -112,7 +113,8 @@ esquerda.
 | B / Y | volta a desenhar |
 
 Com a transformação ligada: D-pad ←/→ gira 5°, ↑/↓ escala 10%, L/R manda
-para trás/para a frente.
+para trás/para a frente. `Select` preenche o caminho (e o fecha)
+ou tira o preenchimento.
 
 ### Modo nós
 
@@ -143,5 +145,6 @@ seria a pior parte do app.
 No cartão SD, em `sdmc:/3dsilu/`:
 
 - `projeto.ilu` — as camadas, com os caminhos vetoriais
-- `desenhoNNN.png` — exportações
+- `desenhoNNN.png` e `desenhoNNN.svg` — exportações
+- `projeto.ruim` — projeto que não pôde ser lido, guardado à parte
 - `referencia.png` — se existir, aparece na tela de cima

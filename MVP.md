@@ -453,7 +453,7 @@ melhor descobrir com 12 passos feitos do que com 16.
 
 ## Ordem de construção
 
-**Feito: 1 a 8 e 10 a 14.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
+**Feito: 1 a 8 e 10 a 16.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
 descartáveis.
 
 1. hello world citro2d no Azahar (valida devkitPro + fluxo)
@@ -891,40 +891,25 @@ Desfazer ganhou `UK_DEL` e `UK_SWAP`, e `UK_NODES` guarda cor e espessura.
 > shortcut: girar muitas vezes acumula arredondamento em 1/8 px; se
 > incomodar, guardar os nós originais e aplicar o total.
 
-### Passo 15 — preenchimento
+### Passo 15 — preenchimento (feito)
 
-- Scanline **even-odd** no mesmo buffer da camada, antes do contorno.
-- Só em caminho fechado.
-- Autointersecção com regra nonzero fica para quando alguém reclamar.
-- Autoteste: preencher um quadrado de lado conhecido e contar os pixels.
+Scanline par/ímpar, cor igual à do contorno; `Select` com a transformação
+ligada. Tocar dentro da área também seleciona. A lupa preenche por linhas na
+resolução da tela. No arquivo e no desfazer, é o bit 1 do byte que já
+guardava aberto/fechado, então projetos antigos abrem igual.
 
-### Passo 16 — exportar SVG
+### Passo 16 — exportar SVG (feito)
 
-- `fprintf`: um `<path d="M … C …">` por caminho, com `stroke`,
-  `stroke-width` e `fill` quando fechado. Os nós viram comandos `C` direto,
-  sem conversão.
-- **A seção vetorial do formato de projeto já ficou pronta no passo 10**, então
-  o 16 é só o SVG.
-- Verificar **fora do app**, abrindo no navegador ou no Inkscape — do mesmo
-  jeito que o PNG foi conferido no GDI+. Formato que só o próprio código lê
-  não prova nada.
+Só as camadas vetoriais. Conferido no navegador.
 
 ### Dívida de andaime
 
-Remendos conscientes, não funcionalidades. Cada um tem gatilho:
+Resolvidos: menu do `Start`, escolha do tipo de camada (só em camada vazia, e
+zera o desfazer) e borracha em camada vetorial. Resta:
 
-1. **A camada de cima nasce vetorial.** Sai quando houver criação de camada
-   com escolha de tipo.
-2. **Não há menu do `Start`.** Hoje `A` salva e `X` exporta, fora do mapa que o
-   documento desenhou. Nasce no passo 14, quando os botões acabarem.
-3. **Desfazer só existe no modo desenho.** Nos modos seleção e nós, `L`/`R`
-   estão ocupados andando pelos nós. Precisa de rota — menu do `Start`, ou
-   `L`+`R` juntos.
-4. **A borracha é ignorada em camada vetorial.** O traço com borracha ligada
-   vira um caminho normal, da cor do pincel. Ou desabilitar a borracha lá, ou
-   dar outro sentido a ela: remover o caminho sob o cursor.
-5. **`spike-*/` e `exemplo-exportado.png`** são material de verificação, não do
-   app.
+- Nos modos seleção e nós não há desfazer (`L`/`R` estão ocupados): volte com
+  `B`.
+- `spike-*/` e `exemplo-exportado.png` são material de verificação.
 
 ### Lacunas conhecidas
 

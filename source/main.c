@@ -210,6 +210,9 @@ static u8    undoClosed[UNDO_MAX];
 static u8    undoWidth[UNDO_MAX];
 static u32   undoRgba[UNDO_MAX];
 
+static u8 pathFlags(const Path *p) { return (p->closed ? 1 : 0) | (p->filled ? 2 : 0); }
+static void pathSetFlags(Path *p, u8 f) { p->closed = f & 1; p->filled = f & 2; }
+
 static void undoRelease(int i)
 {
 	free(undoNodes[i]);
@@ -273,7 +276,7 @@ static void undoPushNodes(int pi)
 	undoNodes[i] = cp;
 	undoNodeN[i] = p->count;
 	undoNodeI[i] = (s16)pi;
-	undoClosed[i] = p->closed;
+	undoClosed[i] = pathFlags(p);
 	undoWidth[i] = p->width;
 	undoRgba[i]  = p->rgba;
 	undoPos = undoCount;
@@ -298,7 +301,8 @@ static void undoDelStep(int at)
 		if (pi > L->paths || L->paths >= PATHS_MAX) return;
 		if (L->pathsHi > L->paths) pathFree(&L->path[L->paths]);
 		memmove(&L->path[pi + 1], &L->path[pi], (L->paths - pi) * sizeof(Path));
-		L->path[pi] = (Path){ undoNodes[at], undoNodeN[at], undoWidth[at], undoRgba[at], undoClosed[at] };
+		L->path[pi] = (Path){ undoNodes[at], undoNodeN[at], undoWidth[at], undoRgba[at], false, false };
+		pathSetFlags(&L->path[pi], undoClosed[at]);
 		undoNodes[at] = NULL;
 		L->pathsHi = ++L->paths;
 	} else {
@@ -306,7 +310,7 @@ static void undoDelStep(int at)
 		Path *p = &L->path[pi];
 		undoNodes[at] = p->n;      undoNodeN[at] = p->count;
 		undoWidth[at] = p->width;  undoRgba[at]  = p->rgba;
-		undoClosed[at] = p->closed;
+		undoClosed[at] = pathFlags(p);
 		memmove(&L->path[pi], &L->path[pi + 1], (L->paths - pi - 1) * sizeof(Path));
 		L->pathsHi = --L->paths;
 	}
@@ -372,7 +376,7 @@ static void undoStep(int at)
 			Node *cn = p->n;  u16 cc = p->count;
 			p->n = undoNodes[at];  p->count = undoNodeN[at];
 			undoNodes[at] = cn;    undoNodeN[at] = cc;
-			bool cl = p->closed; p->closed = undoClosed[at]; undoClosed[at] = cl;
+			u8 fl = pathFlags(p); pathSetFlags(p, undoClosed[at]); undoClosed[at] = fl;
 			u8  w = p->width; p->width = undoWidth[at]; undoWidth[at] = w;
 			u32 c = p->rgba;  p->rgba  = undoRgba[at];  undoRgba[at]  = c;
 			bakeLayer(li);
@@ -428,6 +432,9 @@ static void bakePath(int li, const Path *p)
 	canvas   = layer[li].px;
 	buildMask(brushR);
 	residual = 0.0f;
+
+	if (p->closed && p->filled)
+		pathFillPixels(p, canvas, CANVAS_W, CANVAS_H, TEX_W, (p->rgba << 8) | 0xFF);
 
 	float ax, ay;
 	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
@@ -555,6 +562,18 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 	// 0.85: o pincel assado tem borda suave, o raio visivel e menor que r
 	float r = p->width * 0.5f * 0.85f;
 	u32   c = c2d_of(p->rgba);
+	if (p->closed && p->filled) {
+		int   n_ = pathFlatten(p);
+		float xs[64];
+		for (int row = 0; row < (int)(rh * sc); row++) {
+			int n = scanRow(n_, ry + (row + 0.5f) / sc, xs, 64);
+			for (int i = 0; i + 1 < n; i += 2) {
+				float a = fmaxf(xs[i], rx), b = fminf(xs[i + 1], rx + rw);
+				if (b > a)
+					C2D_DrawRectSolid(ox + (a - rx) * sc, oy + row, z, (b - a) * sc, 1.0f, c);
+			}
+		}
+	}
 	for (int s = 0; s < pathSegs(p); s++) {
 		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
 		int   st = bezierSteps(na, nb) * 2;
@@ -827,7 +846,7 @@ static u8 *layersSerialize(size_t *lenOut)
 				p_u16(p, pa->count); p += 2;
 				*p++ = pa->width;
 				p_u32(p, pa->rgba); p += 4;
-				*p++ = pa->closed ? 1 : 0;
+				*p++ = pathFlags(pa);
 				for (int j = 0; j < pa->count; j++) {
 					const Node *nd = &pa->n[j];
 					p_u16(p, (u16)nd->x);  p_u16(p + 2,  (u16)nd->y);
@@ -892,7 +911,7 @@ static bool layersDeserialize(const u8 *raw, size_t len)
 				}
 				lists[i][k].n = nd; lists[i][k].count = nc;
 				lists[i][k].width = wd ? wd : 1;
-				lists[i][k].rgba = cl; lists[i][k].closed = cs != 0;
+				lists[i][k].rgba = cl; pathSetFlags(&lists[i][k], cs);
 				counts[i]++;
 			}
 		} else {
@@ -942,19 +961,60 @@ static bool projDoSave(void)
 	return ok;
 }
 
-static bool exportPNG(void)
+// Primeiro nome livre desenhoNNN.<ext>: nunca sobrescreve.
+static bool freeName(char *path, size_t len, const char *ext)
 {
 	mkdir("sdmc:/3dsilu", 0777);
-
-	char path[64];
-	int  n;
-	for (n = 0; n < 1000; n++) {
-		snprintf(path, sizeof path, "sdmc:/3dsilu/desenho%03d.png", n);
+	for (int n = 0; n < 1000; n++) {
+		snprintf(path, len, "sdmc:/3dsilu/desenho%03d.%s", n, ext);
 		FILE *t = fopen(path, "rb");
-		if (!t) break;
+		if (!t) return true;
 		fclose(t);
 	}
-	if (n == 1000) return false;
+	return false;
+}
+
+// So as camadas vetoriais: a raster e rascunho e nao tem como virar curva.
+static bool exportSVG(void)
+{
+	char path[64];
+	if (!freeName(path, sizeof path, "svg")) return false;
+	FILE *f = fopen(path, "w");
+	if (!f) return false;
+
+	fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" "
+	           "viewBox=\"0 0 %d %d\">\n", CANVAS_W, CANVAS_H, CANVAS_W, CANVAS_H);
+	for (int i = 0; i < NLAYERS; i++) {
+		if (layer[i].kind != LK_VECTOR) continue;
+		for (int k = 0; k < layer[i].paths; k++) {
+			const Path *p = &layer[i].path[k];
+			fprintf(f, "<path d=\"M %g %g", p->n[0].x / 8.0, p->n[0].y / 8.0);
+			for (int s = 0; s < pathSegs(p); s++) {
+				const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
+				fprintf(f, " C %g %g %g %g %g %g",
+				        (a->x + a->ox) / 8.0, (a->y + a->oy) / 8.0,
+				        (b->x + b->ix) / 8.0, (b->y + b->iy) / 8.0,
+				        b->x / 8.0, b->y / 8.0);
+			}
+			if (p->closed) fprintf(f, " Z");
+			fprintf(f, "\" stroke=\"#%06lx\" stroke-width=\"%g\" stroke-linecap=\"round\" "
+			           "stroke-linejoin=\"round\" fill-rule=\"evenodd\" fill=",
+			        (unsigned long)p->rgba, p->width * 0.85);
+			if (p->closed && p->filled) fprintf(f, "\"#%06lx\"/>\n", (unsigned long)p->rgba);
+			else                        fprintf(f, "\"none\"/>\n");
+		}
+	}
+	fprintf(f, "</svg>\n");
+	bool ok = !ferror(f);
+	ok = (fclose(f) == 0) && ok;
+	if (!ok) remove(path);
+	return ok;
+}
+
+static bool exportPNG(void)
+{
+	char path[64];
+	if (!freeName(path, sizeof path, "png")) return false;
 
 	u8 *flat = (u8 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
 	if (!flat) return false;
@@ -979,6 +1039,52 @@ static bool exportPNG(void)
 	bool ok = pngWrite(path, flat, CANVAS_W, CANVAS_H);
 	free(flat);
 	return ok;
+}
+
+// ------------------------------------------------------------- menu
+enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_QUIT, MI_N };
+static bool menuOpen;
+static int  menuSel;
+
+static bool layerEmpty(int li)
+{
+	if (layer[li].kind == LK_VECTOR) return layer[li].paths == 0;
+	for (int y = 0; y < CANVAS_H; y++)
+		for (int x = 0; x < CANVAS_W; x++)
+			if (layer[li].px[y * TEX_W + x] & 0xFF) return false;
+	return true;
+}
+
+// So camada vazia muda de tipo, para nada se perder. O historico vai junto:
+// uma entrada de um tipo aplicada na camada de outro apagaria o desenho.
+static bool layerToggleKind(void)
+{
+	if (!layerEmpty(active)) return false;
+	for (int i = 0; i < undoCount; i++) undoRelease(i);
+	undoCount = undoPos = 0;
+	pathsClear(active);
+	layer[active].kind = layer[active].kind == LK_VECTOR ? LK_RASTER : LK_VECTOR;
+	projDirty = true;
+	return true;
+}
+
+static void menuDraw(C2D_TextBuf buf)
+{
+	const char *item[MI_N] = {
+		"Salvar projeto", "Exportar PNG", "Exportar SVG",
+		layer[active].kind == LK_VECTOR ? "Camada: vetor" : "Camada: raster",
+		"Salvar e sair" };
+	C2D_TextBufClear(buf);
+	C2D_DrawRectSolid(0, 0, 0.95f, CANVAS_W, CANVAS_H, C2D_Color32(0, 0, 0, 0x90));
+	for (int i = 0; i < MI_N; i++) {
+		float y = 30.0f + i * 36.0f;
+		C2D_Text t;
+		C2D_TextParse(&t, buf, item[i]);
+		C2D_DrawRectSolid(60, y, 0.96f, 200, 32, i == menuSel
+		                  ? C2D_Color32(0x20, 0xC0, 0xFF, 0xFF) : C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		C2D_DrawText(&t, C2D_WithColor, 72, y + 7, 0.97f, 0.6f, 0.6f,
+		             C2D_Color32(0x20, 0x20, 0x20, 0xFF));
+	}
 }
 
 // ---------------------------------------------------------------- main
@@ -1027,7 +1133,9 @@ int main(void)
 	if (healthy) healthy = pickSelfTest();
 	if (healthy) healthy = editSelfTest();
 	if (healthy) healthy = xformSelfTest();
+	if (healthy) healthy = fillSelfTest();
 	if (healthy) healthy = undoSelfTest();
+	projDirty = false;        // os autotestes mexem no desfazer, nao no desenho
 
 	if (!healthy)
 		for (int y = 0; y < CANVAS_H; y++)
@@ -1041,20 +1149,26 @@ int main(void)
 		int    a = 0;
 		u8 *raw = projRead("sdmc:/3dsilu/projeto.ilu", &len,
 		                   CANVAS_W, CANVAS_H, NLAYERS, &a);
-		if (raw) {
-			if (layersDeserialize(raw, len)) setActive(a);
-			free(raw);
+		bool loaded = raw && layersDeserialize(raw, len);
+		if (loaded) setActive(a);
+		free(raw);
+		FILE *old = loaded ? NULL : fopen("sdmc:/3dsilu/projeto.ilu", "rb");
+		if (old) {
+			fclose(old);
+			remove("sdmc:/3dsilu/projeto.ruim");
+			rename("sdmc:/3dsilu/projeto.ilu", "sdmc:/3dsilu/projeto.ruim");
+			flashOk = false; flashFrames = 180;
 		}
 	}
 
-	int   pen = 0;        // 0 fora, 1 primeira amostra descartada, 2 desenhando
+	C2D_TextBuf textBuf = C2D_TextBufNew(256);
+	int   pen = 0;        // 0 fora, 1 primeira amostra descartada, 2 desenhando, 3 ignorar
 	float px = 0, py = 0;
 
 	while (aptMainLoop()) {
 		hidScanInput();
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
-		if ((kDown & KEY_START) && !nodeMode && !selMode) { if (projDirty) projDoSave(); break; }
 
 		if (kDown || (kHeld & KEY_TOUCH)) idleFrames = 0; else idleFrames++;
 		if (healthy && projDirty && pen == 0 && idleFrames > 120) {
@@ -1062,7 +1176,31 @@ int main(void)
 			flashFrames = 60;
 		}
 
-		if (picker) {
+		if (menuOpen) {
+			int pick = -1;
+			if (kDown & KEY_DUP)   menuSel = (menuSel + MI_N - 1) % MI_N;
+			if (kDown & KEY_DDOWN) menuSel = (menuSel + 1) % MI_N;
+			if (kDown & KEY_A)     pick = menuSel;
+			if (kDown & (KEY_B | KEY_START)) menuOpen = false;
+			if (kDown & KEY_TOUCH) {
+				touchPosition t;
+				hidTouchRead(&t);
+				if (t.px >= 60 && t.px < 260 && t.py >= 30 && t.py < 30 + MI_N * 36)
+					pick = menuSel = (t.py - 30) / 36;
+				else
+					menuOpen = false;
+			}
+			if (pick == MI_QUIT) {
+				if (projDirty && !projDoSave()) { flashOk = false; flashFrames = 90; menuOpen = false; }
+				else break;
+			} else if (pick >= 0) {
+				flashOk = pick == MI_SAVE ? projDoSave() : pick == MI_PNG ? exportPNG()
+				        : pick == MI_SVG ? exportSVG() : layerToggleKind();
+				flashFrames = 90;
+				menuOpen = false;
+			}
+			pen = 3;                      // o toque que fechou o menu nao desenha
+		} else if (picker) {
 			if (kDown & KEY_SELECT) picker = false;
 			if (kHeld & KEY_TOUCH) {
 				touchPosition t;
@@ -1223,7 +1361,14 @@ int main(void)
 				} else if (s < 0 && selPath > 0) {
 					pathSwapUndoable(selPath - 1); selPath--;
 				}
-				if (kDown & KEY_SELECT) { picker = true; picked = false; }
+				if ((kDown & KEY_SELECT) && xform && p->count > 2) {
+					undoPushNodes(selPath);
+					p->filled = !(p->closed && p->filled);
+					if (p->filled) p->closed = true;
+					bakeLayer(active);
+				} else if ((kDown & KEY_SELECT) && !xform) {
+					picker = true; picked = false;
+				}
 				if (kDown & KEY_X) {
 					pathDeleteUndoable(selPath);
 					selPath = -1;
@@ -1237,7 +1382,9 @@ int main(void)
 		} else {
 			if (kDown & KEY_DUP   && brushR < MAX_R) buildMask(++brushR);
 			if (kDown & KEY_DDOWN && brushR > 1)     buildMask(--brushR);
+			if (pen == 3 && !(kHeld & KEY_TOUCH)) pen = 0;
 			if (healthy && pen == 0) {
+				if (kDown & KEY_START)  { menuOpen = true; menuSel = 0; }
 				if (kDown & KEY_SELECT) picker = true;
 				if (kDown & KEY_B) eraser = !eraser;
 				if (kDown & KEY_DLEFT  && active > 0)           setActive(active - 1);
@@ -1255,10 +1402,18 @@ int main(void)
 			if (kUp & KEY_TOUCH) {
 				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
 				pen = 0;                     // no release as coordenadas mentem
-			} else if (healthy && (kHeld & KEY_TOUCH)) {
+			} else if (healthy && !menuOpen && pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
 				hidTouchRead(&t);
-				if (pen == 0) {              // primeira amostra: so posiciona
+				if (eraser && layer[active].kind == LK_VECTOR) {
+					// borracha em vetor apaga o caminho inteiro sob a caneta;
+					// como no pincel, a primeira amostra e descartada
+					if (!(kDown & KEY_TOUCH)) {
+						int hit = pathPick(layer[active].path, layer[active].paths,
+						                   t.px, t.py, brushR);
+						if (hit >= 0) pathDeleteUndoable(hit);
+					}
+				} else if (pen == 0) {              // primeira amostra: so posiciona
 					px = t.px; py = t.py;
 					pen = 1; residual = 0;
 				} else {
@@ -1404,9 +1559,12 @@ int main(void)
 			C2D_DrawLine(curX, curY - 7, cc, curX, curY + 7, cc, 1.0f, 0.95f);
 		}
 		if (picker) pickerDraw(colH, colS, colV);
+		if (menuOpen) menuDraw(textBuf);
 
 		C3D_FrameEnd(0);
 	}
+
+	if (healthy && projDirty) projDoSave();   // saida pelo menu HOME
 
 	for (int i = 0; i < NLAYERS; i++) {
 		C3D_TexDelete(&layer[i].tex);

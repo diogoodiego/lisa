@@ -31,6 +31,7 @@ typedef struct {
 	u8    width;     // px de canvas; nao escala com o caminho
 	u32   rgba;
 	bool  closed;
+	bool  filled;    // so vale com closed
 } Path;
 
 // ------------------------------------------------------------ geometria
@@ -146,6 +147,7 @@ static bool pathFit(Path *p, const float *x, const float *y, int n,
 
 	p->n = nodes; p->count = (u16)m;
 	p->width = width; p->rgba = rgba; p->closed = false;
+	p->filled = false;
 	return true;
 }
 
@@ -215,6 +217,80 @@ static bool vetorSelfTest(void)
 	return worst < 9.0f;     // 3 px ao quadrado
 }
 
+// ---------------------------------------------------------- preencher
+
+#define POLY_MAX (NODE_MAX * 24 + 1)
+
+// Achata o caminho num poligono. Buffers estaticos: so o laco principal usa.
+static float polyX[POLY_MAX], polyY[POLY_MAX];
+static int pathFlatten(const Path *p)
+{
+	int m = 0;
+	if (p->count < 2) return 0;
+	bezierPoint(&p->n[0], &p->n[1], 0.0f, &polyX[0], &polyY[0]);
+	m = 1;
+	for (int s = 0; s + 1 < p->count + (p->closed ? 1 : 0); s++) {
+		const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
+		int st = bezierSteps(a, b);
+		for (int k = 1; k <= st && m < POLY_MAX; k++, m++)
+			bezierPoint(a, b, (float)k / st, &polyX[m], &polyY[m]);
+	}
+	return m;
+}
+
+// Cruzamentos da linha y com o poligono, ordenados. Par/impar: entre o
+// primeiro e o segundo e dentro, e assim por diante.
+static int scanRow(int m, float y, float *xs, int max)
+{
+	int n = 0;
+	for (int i = 0, j = m - 1; i < m; j = i++) {
+		if ((polyY[i] <= y) == (polyY[j] <= y)) continue;
+		float x = polyX[j] + (y - polyY[j]) * (polyX[i] - polyX[j]) / (polyY[i] - polyY[j]);
+		if (n >= max) break;
+		int k = n++;
+		while (k > 0 && xs[k - 1] > x) { xs[k] = xs[k - 1]; k--; }
+		xs[k] = x;
+	}
+	return n;
+}
+
+static void pathFillPixels(const Path *p, u32 *px, int w, int h, int stride, u32 color)
+{
+	int m = pathFlatten(p);
+	float xs[64];
+	for (int y = 0; y < h; y++) {
+		int n = scanRow(m, y + 0.5f, xs, 64);
+		for (int i = 0; i + 1 < n; i += 2) {
+			int a = (int)ceilf(xs[i] - 0.5f), b = (int)ceilf(xs[i + 1] - 0.5f);
+			if (a < 0) a = 0;
+			if (b > w) b = w;
+			for (int x = a; x < b; x++) px[y * stride + x] = color;
+		}
+	}
+}
+
+static bool pathInside(const Path *p, float x, float y)
+{
+	float xs[64];
+	int n = scanRow(pathFlatten(p), y, xs, 64), left = 0;
+	while (left < n && xs[left] < x) left++;
+	return left & 1;
+}
+
+static bool fillSelfTest(void)
+{
+	// quadrado de 10x10 de quinas: tem que pintar exatamente 100 pixels
+	Node n[4] = { { 2 * SUB, 2 * SUB, 0,0,0,0,0 }, { 12 * SUB, 2 * SUB, 0,0,0,0,0 },
+	              { 12 * SUB, 12 * SUB, 0,0,0,0,0 }, { 2 * SUB, 12 * SUB, 0,0,0,0,0 } };
+	Path p = { n, 4, 2, 0, true, true };
+	static u32 px[16 * 16];
+	memset(px, 0, sizeof px);
+	pathFillPixels(&p, px, 16, 16, 16, 1);
+	int c = 0;
+	for (int i = 0; i < 256; i++) c += px[i];
+	return c == 100 && pathInside(&p, 7, 7) && !pathInside(&p, 14, 7);
+}
+
 // ------------------------------------------------------- acerto no toque
 
 // Caixa que contem a curva inteira. Uma Bezier nunca sai do casco convexo
@@ -279,6 +355,9 @@ static int pathPick(const Path *list, int n, float px, float py, float slack)
 		if (px < x0 - tol || px > x1 + tol || py < y0 - tol || py > y1 + tol)
 			continue;
 		float d = pathDist2(&list[i], px, py);
+		// dentro do preenchimento tambem acerta, perdendo para um contorno perto
+		if (d > tol * tol && list[i].filled && list[i].closed && pathInside(&list[i], px, py))
+			d = tol * tol;
 		if (d <= tol * tol && d < best) { best = d; hit = i; }
 	}
 	return hit;      // empate fica com o mais recente, que esta mais acima
@@ -368,7 +447,7 @@ static bool pathDelete(Path *p, int i)
 	if (p->count <= 2 || i < 0 || i >= p->count) return false;
 	memmove(p->n + i, p->n + i + 1, sizeof(Node) * (p->count - i - 1));
 	p->count--;
-	if (p->count < 3) p->closed = false;
+	if (p->count < 3) p->closed = p->filled = false;
 	return true;
 }
 
