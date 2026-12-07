@@ -14,7 +14,9 @@ falta testar no console. O que falta, com detalhe, está no [roadmap](MVP.md#roa
 - Borracha por alpha, paleta HSV com matiz e 16 swatches
 - Desfazer/refazer em 16 passos, com três naturezas (pixels, caminhos, nós)
 - Camada vetorial: o traço vira caminho Bézier, com seleção e edição de nós
-- Lupa de 4× na tela de cima enquanto se seleciona ou edita nós
+- Zoom até 8× na tela de baixo, com a de cima mostrando o canvas inteiro
+- Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
+- Time-lapse de cada desenho
 - Imagem de referência carregada do cartão
 - Preenchimento de caminhos e exportação SVG (só as camadas vetoriais)
 - Exportar PNG, salvar projeto com autosave e gravação atômica
@@ -83,6 +85,29 @@ O app ainda não foi testado em um console real.
 A mão direita segura a stylus, então tudo que se usa a todo momento fica à
 esquerda.
 
+### Tela inicial
+
+Lista os desenhos do cartão. Toque numa linha para ver a prévia na tela de
+cima; toque de novo para abrir.
+
+| Botão | Ação |
+|---|---|
+| A | abrir |
+| Y | novo |
+| L | duplicar |
+| Select | renomear |
+| X | apagar (pede confirmação) |
+| R | time-lapse (A pausa, B sai) |
+| Start | fechar o app |
+
+### Zoom
+
+Vale em todos os modos do editor: segure `L` e use o D-pad cima/baixo (ou
+`ZL`/`ZR` no New 3DS), até 8×. O Circle Pad move a vista ao desenhar; na
+seleção e nos nós, a vista segue o cursor. Um toque curto em `L` continua
+sendo a ação do `L`. A tela de cima mostra sempre o canvas inteiro, com um
+retângulo na área ampliada, e uma barra com os botões do modo atual.
+
 ### Desenhando
 
 | Botão | Ação |
@@ -96,7 +121,7 @@ esquerda.
 | Y | modo seleção (só em camada vetorial) |
 | A | salvar projeto |
 | X | exportar PNG |
-| Start | menu: salvar, exportar PNG ou SVG, tipo da camada, sair |
+| Start | menu: salvar, exportar PNG ou SVG, tipo da camada, voltar ao início |
 
 ### Modo seleção
 
@@ -144,7 +169,7 @@ seria a pior parte do app.
 
 No cartão SD, em `sdmc:/3dsilu/`:
 
-- `projeto.ilu` — as camadas, com os caminhos vetoriais
+- `<nome>.ilu` — um desenho: as camadas, com os caminhos vetoriais
+- `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
-- `projeto.ruim` — projeto que não pôde ser lido, guardado à parte
 - `referencia.png` — se existir, aparece na tela de cima

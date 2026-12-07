@@ -16,6 +16,7 @@
 #include "ref.h"
 #include "proj.h"
 #include "vetor.h"
+#include "ui.h"
 #include <sys/stat.h>
 
 #define CANVAS_W 320
@@ -71,8 +72,8 @@ static int  selPath = -1;
 static bool xform, drag, armed, picked;
 static float dragX, dragY;
 static float curX = CANVAS_W / 2, curY = CANVAS_H / 2;
-static Tex3DS_SubTexture loupeSub;
-static C2D_Image loupeImg[NLAYERS];
+static float vz = 1, vx, vy;      // vista da tela de baixo: zoom e canto
+static bool  tlPending;            // ha acao nova para o time-lapse
 static float colH = 0.0f, colS = 0.0f, colV = 0.12f;
 
 static void setActive(int i)
@@ -242,7 +243,7 @@ static int undoSlot(void)
 		undoCount--;
 	}
 	undoLayer[undoCount] = active;
-	projDirty = true;
+	projDirty = tlPending = true;
 	return undoCount++;
 }
 
@@ -387,7 +388,7 @@ static void undoStep(int at)
 		layerSwap(li, undoBuf[at]);
 		break;
 	}
-	projDirty = true;
+	projDirty = tlPending = true;
 }
 
 static void undoDo(void)
@@ -510,7 +511,7 @@ static void editLive(void)
 // pequena, mostrar as alcas de todos seria mais estorvo que ajuda.
 static int nodePick(const Path *p, float cx, float cy, int cur, int *outIdx)
 {
-	float best = 36.0f;          // 6 px
+	float best = 36.0f / (vz * vz);          // 6 px de tela
 	int   kind = GRAB_NONE, idx = -1;
 
 	for (int i = 0; i < p->count; i++) {
@@ -561,6 +562,9 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 {
 	// 0.85: o pincel assado tem borda suave, o raio visivel e menor que r
 	float r = p->width * 0.5f * 0.85f;
+	float bx0, by0, bx1, by1;
+	pathBBox(p, &bx0, &by0, &bx1, &by1);      // caminho fora da vista nem e achatado
+	if (bx1 < rx - r || bx0 > rx + rw + r || by1 < ry - r || by0 > ry + rh + r) return;
 	u32   c = c2d_of(p->rgba);
 	if (p->closed && p->filled) {
 		int   n_ = pathFlatten(p);
@@ -576,7 +580,7 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 	}
 	for (int s = 0; s < pathSegs(p); s++) {
 		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
-		int   st = bezierSteps(na, nb) * 2;
+		int   st = bezierSteps(na, nb);
 		float ax, ay;
 		bezierPoint(na, nb, 0.0f, &ax, &ay);
 		for (int k = 1; k <= st; k++) {
@@ -587,7 +591,7 @@ static void drawPathVector(const Path *p, float ox, float oy, float rx, float ry
 				float x0 = ox + (ax - rx) * sc, y0 = oy + (ay - ry) * sc;
 				float x1 = ox + (bx - rx) * sc, y1 = oy + (by - ry) * sc;
 				C2D_DrawLine(x0, y0, c, x1, y1, c, 2.0f * r * sc, z);
-				C2D_DrawCircleSolid(x0, y0, z, r * sc, c);   // juntas redondas
+				if (k == 1) C2D_DrawCircleSolid(x0, y0, z, r * sc, c);   // juntas redondas
 				C2D_DrawCircleSolid(x1, y1, z, r * sc, c);
 			}
 			ax = bx; ay = by;
@@ -785,7 +789,7 @@ static void sampAdd(float x, float y)
 {
 	if (sampN > 0) {
 		float dx = x - sampX[sampN - 1], dy = y - sampY[sampN - 1];
-		if (dx * dx + dy * dy < 2.25f) return;      // < 1,5 px: o RDP jogaria fora
+		if (dx * dx + dy * dy < 2.25f / (vz * vz)) return;      // < 1,5 px: o RDP jogaria fora
 	}
 	if (sampN >= SAMP_MAX) {                        // cheio: fica com uma de cada duas
 		for (int i = 0; i * 2 < sampN; i++) { sampX[i] = sampX[i * 2]; sampY[i] = sampY[i * 2]; }
@@ -804,7 +808,7 @@ static void vectorCommit(void)
 		for (int i = L->paths; i < L->pathsHi; i++) pathFree(&L->path[i]);
 		L->pathsHi = L->paths;                      // o refazer pendente morre aqui
 		Path np;
-		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL, (u8)(brushR * 2), brushRGB)) {
+		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL / vz, (u8)(brushR * 2), brushRGB)) {
 			L->path[L->paths++] = np;
 			L->pathsHi = L->paths;
 		}
@@ -948,19 +952,6 @@ fail:
 	return false;
 }
 
-static bool projDoSave(void)
-{
-	size_t len;
-	u8 *raw = layersSerialize(&len);
-	if (!raw) return false;
-	mkdir("sdmc:/3dsilu", 0777);
-	bool ok = projWrite("sdmc:/3dsilu/projeto.ilu", raw, len,
-	                    CANVAS_W, CANVAS_H, NLAYERS, active);
-	free(raw);
-	if (ok) projDirty = false;
-	return ok;
-}
-
 // Primeiro nome livre desenhoNNN.<ext>: nunca sobrescreve.
 static bool freeName(char *path, size_t len, const char *ext)
 {
@@ -1011,14 +1002,8 @@ static bool exportSVG(void)
 	return ok;
 }
 
-static bool exportPNG(void)
+static void flatten(u8 *flat)
 {
-	char path[64];
-	if (!freeName(path, sizeof path, "png")) return false;
-
-	u8 *flat = (u8 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
-	if (!flat) return false;
-
 	for (int y = 0; y < CANVAS_H; y++) {
 		for (int x = 0; x < CANVAS_W; x++) {
 			u32 r = 255, g = 255, b = 255;            // o papel
@@ -1035,6 +1020,17 @@ static bool exportPNG(void)
 			d[0] = r; d[1] = g; d[2] = b; d[3] = 255;
 		}
 	}
+}
+
+static bool exportPNG(void)
+{
+	char path[64];
+	if (!freeName(path, sizeof path, "png")) return false;
+
+	u8 *flat = (u8 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
+	if (!flat) return false;
+
+	flatten(flat);
 
 	bool ok = pngWrite(path, flat, CANVAS_W, CANVAS_H);
 	free(flat);
@@ -1042,7 +1038,7 @@ static bool exportPNG(void)
 }
 
 // ------------------------------------------------------------- menu
-enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_QUIT, MI_N };
+enum { MI_SAVE, MI_PNG, MI_SVG, MI_KIND, MI_HOME, MI_N };
 static bool menuOpen;
 static int  menuSel;
 
@@ -1073,18 +1069,42 @@ static void menuDraw(C2D_TextBuf buf)
 	const char *item[MI_N] = {
 		"Salvar projeto", "Exportar PNG", "Exportar SVG",
 		layer[active].kind == LK_VECTOR ? "Camada: vetor" : "Camada: raster",
-		"Salvar e sair" };
-	C2D_TextBufClear(buf);
+		"Voltar ao inicio" };
 	C2D_DrawRectSolid(0, 0, 0.95f, CANVAS_W, CANVAS_H, C2D_Color32(0, 0, 0, 0x90));
 	for (int i = 0; i < MI_N; i++) {
 		float y = 30.0f + i * 36.0f;
 		C2D_Text t;
 		C2D_TextParse(&t, buf, item[i]);
 		C2D_DrawRectSolid(60, y, 0.96f, 200, 32, i == menuSel
-		                  ? C2D_Color32(0x20, 0xC0, 0xFF, 0xFF) : C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		                  ? UI_ACCENT : UI_PAPER);
 		C2D_DrawText(&t, C2D_WithColor, 72, y + 7, 0.97f, 0.6f, 0.6f,
 		             C2D_Color32(0x20, 0x20, 0x20, 0xFF));
 	}
+}
+
+#include "home.h"
+
+// A legenda muda com o modo.
+static void drawHints(C2D_TextBuf buf, bool menu, bool pick)
+{
+	static const Hint draw_[] = { { "L", IC_UNDO }, { "R", IC_REDO }, { "L+|", IC_ZOOM }, { "O", IC_PAN },
+		{ "|", IC_SIZE }, { "=", IC_LAYERS }, { "B", IC_ERASER }, { "SEL", IC_PALETTE },
+		{ "Y", IC_SELECT }, { "ST", IC_MENU } };
+	static const Hint sel_[] = { { "O", IC_SELECT }, { "+", IC_PAN }, { "L R", IC_WIDTH }, { "SEL", IC_PALETTE },
+		{ "X", IC_TRASH }, { "A", IC_NODES }, { "ST", IC_ROTATE }, { "B", IC_BACK } };
+	static const Hint xf_[] = { { "=", IC_ROTATE }, { "|", IC_ZOOM }, { "L R", IC_ORDER },
+		{ "SEL", IC_FILL }, { "ST", IC_CHECK }, { "B", IC_BACK } };
+	static const Hint node_[] = { { "L R", IC_PREVNEXT }, { "A", IC_GRAB }, { "+", IC_PAN }, { "Y", IC_CURVE },
+		{ "X", IC_TRASH }, { "SEL", IC_PLUS }, { "ST", IC_LOOP }, { "B", IC_BACK } };
+	static const Hint menu_[] = { { "|", IC_PAN }, { "A", IC_CHECK }, { "B", IC_BACK } };
+	static const Hint pick_[] = { { "SEL", IC_CHECK } };
+#define L_(a) uiLegend(buf, a, sizeof a / sizeof a[0], 216)
+	if      (menu)     L_(menu_);
+	else if (pick)     L_(pick_);
+	else if (nodeMode) L_(node_);
+	else if (selMode)  { if (xform) L_(xf_); else L_(sel_); }
+	else               L_(draw_);
+#undef L_
 }
 
 // ---------------------------------------------------------------- main
@@ -1092,8 +1112,8 @@ static void menuDraw(C2D_TextBuf buf)
 int main(void)
 {
 	gfxInitDefault();
-	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4);
+	C2D_Init(C2D_DEFAULT_MAX_OBJECTS * 4);   // vetor ampliado usa muitas primitivas
 	C2D_Prepare();
 
 	C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
@@ -1110,11 +1130,9 @@ int main(void)
 		layer[i].px = (u32 *)linearAlloc(TEX_W * TEX_H * 4);
 		memset(layer[i].px, 0, TEX_W * TEX_H * 4);
 		C3D_TexInit(&layer[i].tex, TEX_W, TEX_H, GPU_RGBA8);
-		C3D_TexSetFilter(&layer[i].tex, GPU_NEAREST, GPU_NEAREST);
+		C3D_TexSetFilter(&layer[i].tex, GPU_NEAREST, GPU_LINEAR);   // a previa reduz
 		layer[i].img.tex    = &layer[i].tex;
 		layer[i].img.subtex = &sub;
-		loupeImg[i].tex    = &layer[i].tex;
-		loupeImg[i].subtex = &loupeSub;
 		// andaime: sem UI para criar camada, a de cima nasce vetorial
 		layer[i].kind = (i == NLAYERS - 1) ? LK_VECTOR : LK_RASTER;
 	}
@@ -1142,26 +1160,13 @@ int main(void)
 			for (int x = 0; x < CANVAS_W; x++)
 				layer[0].px[y * TEX_W + x] = RGBA8(255, 0, 0, 255);
 
-	// Retoma o desenho de onde parou. Depois dos autotestes, que rabiscam
-	// as camadas de proposito.
-	if (healthy) {
-		size_t len;
-		int    a = 0;
-		u8 *raw = projRead("sdmc:/3dsilu/projeto.ilu", &len,
-		                   CANVAS_W, CANVAS_H, NLAYERS, &a);
-		bool loaded = raw && layersDeserialize(raw, len);
-		if (loaded) setActive(a);
-		free(raw);
-		FILE *old = loaded ? NULL : fopen("sdmc:/3dsilu/projeto.ilu", "rb");
-		if (old) {
-			fclose(old);
-			remove("sdmc:/3dsilu/projeto.ruim");
-			rename("sdmc:/3dsilu/projeto.ilu", "sdmc:/3dsilu/projeto.ruim");
-			flashOk = false; flashFrames = 180;
-		}
-	}
+	// comeca na tela inicial (se um autoteste falhar, vai direto ao vermelho)
+	bool atHome = healthy, zoomUsed = false;
+	int  still = 0;                       // quadros sem nada mudar embaixo
+	float seen[4] = { 0, 0, 0, 0 };
+	if (atHome) filesRefresh(NULL);
 
-	C2D_TextBuf textBuf = C2D_TextBufNew(256);
+	C2D_TextBuf textBuf = C2D_TextBufNew(1024);
 	int   pen = 0;        // 0 fora, 1 primeira amostra descartada, 2 desenhando, 3 ignorar
 	float px = 0, py = 0;
 
@@ -1170,8 +1175,52 @@ int main(void)
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
 
+		if (atHome) {
+			bool open = false;
+			if (!homeInput(kDown, &open)) break;
+			if (open) { atHome = false; pen = 3; idleFrames = 0; }
+			kDown = kHeld = kUp = 0;       // nada vaza para o editor
+		}
+
+		// L tambem e modificador do zoom: a acao dele so dispara ao soltar
+		if (!atHome && !menuOpen && !picker) {
+			int step = ((kDown & KEY_ZR) ? 1 : 0) - ((kDown & KEY_ZL) ? 1 : 0);
+			if (kDown & KEY_L) zoomUsed = false;
+			if (kHeld & KEY_L) {
+				if (kDown & KEY_DUP)   step = 1;
+				if (kDown & KEY_DDOWN) step = -1;
+				if (step) zoomUsed = true;
+				kDown &= ~(KEY_L | KEY_DUP | KEY_DDOWN);
+			} else if ((kUp & KEY_L) && !zoomUsed) {
+				kDown |= KEY_L;
+			}
+			if (step && pen != 2 && !drag) {
+				float cx = vx + CANVAS_W / vz / 2, cy = vy + CANVAS_H / vz / 2;
+				if (selMode || nodeMode) { cx = curX; cy = curY; }
+				vz = step > 0 ? (vz < 8 ? vz * 2 : 8) : (vz > 1 ? vz / 2 : 1);
+				vx = cx - CANVAS_W / vz / 2;
+				vy = cy - CANVAS_H / vz / 2;
+			}
+			if (!selMode && !nodeMode && pen != 2) {          // Circle Pad move a vista
+				circlePosition pad;
+				hidCircleRead(&pad);
+				if (pad.dx > 20 || pad.dx < -20) vx += pad.dx * 0.03f / vz;
+				if (pad.dy > 20 || pad.dy < -20) vy -= pad.dy * 0.03f / vz;
+			} else if ((selMode || nodeMode) && !(kHeld & KEY_TOUCH)) {   // a vista segue o cursor
+				float mx = 24 / vz, my = 24 / vz;
+				if (curX < vx + mx) vx = curX - mx;
+				if (curY < vy + my) vy = curY - my;
+				if (curX > vx + CANVAS_W / vz - mx) vx = curX - CANVAS_W / vz + mx;
+				if (curY > vy + CANVAS_H / vz - my) vy = curY - CANVAS_H / vz + my;
+			}
+			if (vx > CANVAS_W - CANVAS_W / vz) vx = CANVAS_W - CANVAS_W / vz;
+			if (vy > CANVAS_H - CANVAS_H / vz) vy = CANVAS_H - CANVAS_H / vz;
+			if (vx < 0) vx = 0;
+			if (vy < 0) vy = 0;
+		}
+
 		if (kDown || (kHeld & KEY_TOUCH)) idleFrames = 0; else idleFrames++;
-		if (healthy && projDirty && pen == 0 && idleFrames > 120) {
+		if (healthy && !atHome && projDirty && pen != 2 && idleFrames > 120) {
 			flashOk = projDoSave();   // autosave na pausa, nunca no meio do traco
 			flashFrames = 60;
 		}
@@ -1190,9 +1239,9 @@ int main(void)
 				else
 					menuOpen = false;
 			}
-			if (pick == MI_QUIT) {
+			if (pick == MI_HOME) {
 				if (projDirty && !projDoSave()) { flashOk = false; flashFrames = 90; menuOpen = false; }
-				else break;
+				else { atHome = true; menuOpen = false; filesRefresh(curName); }
 			} else if (pick >= 0) {
 				flashOk = pick == MI_SAVE ? projDoSave() : pick == MI_PNG ? exportPNG()
 				        : pick == MI_SVG ? exportSVG() : layerToggleKind();
@@ -1239,16 +1288,16 @@ int main(void)
 
 				circlePosition cp;
 				hidCircleRead(&cp);
-				if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.015f;
-				if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.015f;
-				if (kDown & KEY_DLEFT)  curX -= 1.0f;
-				if (kDown & KEY_DRIGHT) curX += 1.0f;
-				if (kDown & KEY_DUP)    curY -= 1.0f;
-				if (kDown & KEY_DDOWN)  curY += 1.0f;
+				if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.015f / vz;
+				if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.015f / vz;
+				if (kDown & KEY_DLEFT)  curX -= 1.0f / vz;
+				if (kDown & KEY_DRIGHT) curX += 1.0f / vz;
+				if (kDown & KEY_DUP)    curY -= 1.0f / vz;
+				if (kDown & KEY_DDOWN)  curY += 1.0f / vz;
 				if (kDown & KEY_TOUCH) {
 					touchPosition t;
 					hidTouchRead(&t);
-					curX = t.px; curY = t.py;
+					curX = vx + t.px / vz; curY = vy + t.py / vz;
 				}
 				if (curX < 0) curX = 0;
 				if (curY < 0) curY = 0;
@@ -1262,7 +1311,7 @@ int main(void)
 					int   s = pathNearest(p, curX, curY, &t);
 					// parado sobre um no (o normal depois de L/R): insere no meio do segmento seguinte
 					float ndx = curX - (float)p->n[nodeIdx].x / SUB, ndy = curY - (float)p->n[nodeIdx].y / SUB;
-					if (ndx * ndx + ndy * ndy < 9.0f) {
+					if (ndx * ndx + ndy * ndy < 9.0f / (vz * vz)) {
 						s = nodeIdx < pathSegs(p) ? nodeIdx : pathSegs(p) - 1;
 						t = 0.5f;
 					}
@@ -1310,11 +1359,12 @@ int main(void)
 			float ox = curX, oy = curY;
 			circlePosition cp;
 			hidCircleRead(&cp);
-			if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.025f;
-			if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.025f;
+			if (cp.dx > 20 || cp.dx < -20) curX += cp.dx * 0.025f / vz;
+			if (cp.dy > 20 || cp.dy < -20) curY -= cp.dy * 0.025f / vz;
 			touchPosition t = { 0, 0 };
 			if (kHeld & KEY_TOUCH) hidTouchRead(&t);
-			if (kDown & KEY_TOUCH) { curX = t.px; curY = t.py; dragX = t.px; dragY = t.py; }
+			float tx = vx + t.px / vz, ty = vy + t.py / vz;
+			if (kDown & KEY_TOUCH) { curX = tx; curY = ty; dragX = tx; dragY = ty; }
 			if (curX < 0) curX = 0;
 			if (curY < 0) curY = 0;
 			if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
@@ -1323,20 +1373,20 @@ int main(void)
 			// so escolhe de novo quando o cursor anda: um caminho girado ou
 			// escalado continua selecionado
 			if (!drag && (curX != ox || curY != oy || (kDown & KEY_TOUCH) || selPath >= L->paths))
-				selPath = pathPick(L->path, L->paths, curX, curY, 4.0f);
+				selPath = pathPick(L->path, L->paths, curX, curY, 4.0f / vz);
 			if (kDown & KEY_TOUCH) armed = selMode && selPath >= 0;
 
 			// arrastar move o caminho; o limiar evita que um toque o desloque
 			if (armed && (kHeld & KEY_TOUCH) && !(kUp & KEY_TOUCH) && selPath >= 0 && editBase) {
-				float dx = t.px - dragX, dy = t.py - dragY;
-				if (!drag && dx * dx + dy * dy >= 9.0f) {
+				float dx = tx - dragX, dy = ty - dragY;
+				if (!drag && dx * dx + dy * dy >= 9.0f / (vz * vz)) {
 					undoPushNodes(selPath);
 					editBaseBuild();
 					drag = true;
 				}
 				if (drag && (dx || dy)) {
 					pathTranslate(&L->path[selPath], dx, dy);
-					curX = t.px; curY = t.py; dragX = t.px; dragY = t.py;
+					curX = tx; curY = ty; dragX = tx; dragY = ty;
 					editDirty = true;
 				}
 			}
@@ -1410,15 +1460,15 @@ int main(void)
 					// como no pincel, a primeira amostra e descartada
 					if (!(kDown & KEY_TOUCH)) {
 						int hit = pathPick(layer[active].path, layer[active].paths,
-						                   t.px, t.py, brushR);
+						                   vx + t.px / vz, vy + t.py / vz, brushR / vz + 2);
 						if (hit >= 0) pathDeleteUndoable(hit);
 					}
 				} else if (pen == 0) {              // primeira amostra: so posiciona
-					px = t.px; py = t.py;
+					px = vx + t.px / vz; py = vy + t.py / vz;
 					pen = 1; residual = 0;
 				} else {
-					float nx = px + (t.px - px) * EMA;
-					float ny = py + (t.py - py) * EMA;
+					float nx = px + (vx + t.px / vz - px) * EMA;
+					float ny = py + (vy + t.py / vz - py) * EMA;
 					if (pen == 1) {
 						px = nx; py = ny; pen = 2;
 						undoPush();          // so aqui: toque de 1 frame nao vira passo
@@ -1434,6 +1484,11 @@ int main(void)
 		}
 
 		if ((nodeMode || drag) && editDirty) editLive();
+		// time-lapse: um quadro por acao, so quando ela terminou
+		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !(kHeld & KEY_TOUCH)) {
+			tlCapture();
+			tlPending = false;
+		}
 
 		// shortcut: sobe as tres camadas todo frame. Uma so bastaria, mas o
 		// transfer custa 183 us e um flag de sujo que erra deixa pixel velho
@@ -1447,124 +1502,89 @@ int main(void)
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
-		// ---- tela de cima: painel fixo, nenhuma UI sobre o canvas
-		C2D_TargetClear(top, C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		// ---- tela de cima: o canvas inteiro, sempre; nunca amplia
+		C2D_TextBufClear(textBuf);
+		C2D_TargetClear(top, UI_PAPER);
 		C2D_SceneBegin(top);
 
-		if (eraser) {
-			C2D_DrawCircleSolid(90.0f, 110.0f, 0.1f, (float)brushR + 1.5f,
-			                    C2D_Color32(0x20, 0x20, 0x20, 0xFF));
-			C2D_DrawCircleSolid(90.0f, 110.0f, 0.15f, (float)brushR,
-			                    C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
+		if (atHome) {
+			homeDrawTop(textBuf);
+			if (flashFrames > 0) C2D_DrawRectSolid(372, 4, 0.5f, 20, 8, UI_BAD);
 		} else {
-			C2D_DrawCircleSolid(90.0f, 110.0f, 0.1f, (float)brushR, c2d_of(brushRGB));
-		}
-		C2D_DrawRectSolid(60.0f, 170.0f, 0.1f, 62.0f, 22.0f,
-		                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
-		C2D_DrawRectSolid(62.0f, 172.0f, 0.15f, 58.0f, 18.0f, c2d_of(brushRGB));
+			C2D_DrawRectSolid(0, 0, 0.05f, 288, 216, UI_WHITE);
+			for (int i = 0; i < NLAYERS; i++)
+				C2D_DrawImageAt(layer[i].img, 0, 0, 0.1f + i * 0.05f, NULL, 0.9f, 0.9f);
+			if (vz > 1) box(vx * 0.9f, vy * 0.9f, 288 / vz, 216 / vz, UI_ACCENT, 0.4f);
+			if (selMode || nodeMode)
+				C2D_DrawCircleSolid(curX * 0.9f, curY * 0.9f, 0.45f, 2.5f, UI_ACCENT);
 
-		if (selMode || nodeMode) {
-			// A lupa e a mesma textura das camadas com outras texcoords:
-			// o sub-retangulo ja recorta, nao precisa de scissor.
-			const int rw = 40, rh = 30;
-			int rx = (int)curX - rw / 2, ry = (int)curY - rh / 2;
-			if (rx < 0) rx = 0;
-			if (ry < 0) ry = 0;
-			if (rx > CANVAS_W - rw) rx = CANVAS_W - rw;
-			if (ry > CANVAS_H - rh) ry = CANVAS_H - rh;
-			loupeSub.width  = rw;
-			loupeSub.height = rh;
-			loupeSub.left   = (float)rx / TEX_W;
-			loupeSub.right  = (float)(rx + rw) / TEX_W;
-			loupeSub.top    = 1.0f - (float)ry / TEX_H;
-			loupeSub.bottom = 1.0f - (float)(ry + rh) / TEX_H;
-
-			C2D_DrawRectSolid(108.0f, 23.0f, 0.1f, 169.0f, 129.0f,
-			                  C2D_Color32(0x20, 0x20, 0x20, 0xFF));
-			C2D_DrawRectSolid(110.0f, 25.0f, 0.15f, 165.0f, 125.0f,
-			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
-			// o scissor e nas coordenadas do framebuffer, que e girado
-			C2D_Flush();
-			C3D_SetScissor(GPU_SCISSOR_NORMAL, 240 - 150, 400 - 275, 240 - 25, 400 - 110);
+			// coluna: camadas, pincel, referencia
 			for (int i = 0; i < NLAYERS; i++) {
-				float z = 0.2f + i * 0.02f;
-				if (layer[i].kind == LK_VECTOR)
-					for (int k = 0; k < layer[i].paths; k++)
-						drawPathVector(&layer[i].path[k], 110.0f, 25.0f, rx, ry, rw, rh, 165.0f / rw, z);
-				else
-					C2D_DrawImageAt(loupeImg[i], 110.0f, 25.0f, z, NULL, 165.0f / rw, 125.0f / rh);
+				float ty = 4.0f + (NLAYERS - 1 - i) * 40.0f;
+				C2D_DrawRectSolid(310, ty - 2, 0.1f, 52, 40, i == active ? UI_ACCENT : UI_LINE);
+				C2D_DrawRectSolid(312, ty, 0.2f, 48, 36, UI_WHITE);
+				C2D_DrawImageAt(layer[i].img, 312, ty, 0.3f, NULL, 0.15f, 0.15f);
+				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 370, ty + 11, UI_INK, 0.3f);
 			}
-			C2D_Flush();
-			C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-			float cx = 110.0f + (curX - rx) * (165.0f / rw);
-			float cy = 25.0f  + (curY - ry) * (125.0f / rh);
-			u32 cc = C2D_Color32(0xFF, 0x30, 0x30, 0xFF);
-			if (selPath >= 0 && selPath < layer[active].paths) {
-				clipX0 = rx; clipY0 = ry;
-				clipX1 = rx + rw; clipY1 = ry + rh;
-				drawPathOverlay(&layer[active].path[selPath], 110.0f, 25.0f,
-				                (float)rx, (float)ry,
-				                165.0f / rw, 125.0f / rh, true);
-			}
-			C2D_DrawLine(cx - 9, cy, cc, cx + 9, cy, cc, 1.0f, 0.4f);
-			C2D_DrawLine(cx, cy - 9, cc, cx, cy + 9, cc, 1.0f, 0.4f);
-		} else if (ref.ok) {
-			C2D_DrawRectSolid(108.0f, 23.0f, 0.1f, 169.0f, 129.0f,
-			                  C2D_Color32(0xC4, 0xC0, 0xB8, 0xFF));
-			C2D_DrawRectSolid(110.0f, 25.0f, 0.15f, 165.0f, 125.0f,
-			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
-			refDraw(&ref, 110.0f, 25.0f, 165.0f, 125.0f);
+			float br = brushR > 16 ? 16 : brushR;
+			if (eraser) uiIcon(IC_ERASER, 321, 135, UI_INK, 0.3f);
+			else        C2D_DrawCircleSolid(328, 142, 0.3f, br, c2d_of(brushRGB));
+			C2D_DrawRectSolid(356, 134, 0.3f, 24, 16, c2d_of(brushRGB));
+			if (ref.ok) refDraw(&ref, 292.0f, 162.0f, 104.0f, 50.0f);
+
+			// desfazer: um traco por passo, na base da previa
+			for (int i = 0; i < undoCount; i++)
+				C2D_DrawRectSolid(4 + i * 7, 209, 0.5f, 5, 4, i < undoPos ? UI_INK : UI_LINE);
+			if (flashFrames > 0)
+				C2D_DrawRectSolid(264, 4, 0.5f, 20, 8, flashOk ? UI_OK : UI_BAD);
+			drawHints(textBuf, menuOpen, picker);
 		}
+		if (flashFrames > 0) flashFrames--;
 
-		for (int i = 0; i < NLAYERS; i++) {
-			float tx = 290.0f, ty = 12.0f + (NLAYERS - 1 - i) * 72.0f;
-			bool  on = (i == active);
-			C2D_DrawRectSolid(tx - 3, ty - 3, 0.1f, 86.0f, 66.0f,
-			                  on ? C2D_Color32(0x20, 0x20, 0x20, 0xFF)
-			                     : C2D_Color32(0xC4, 0xC0, 0xB8, 0xFF));
-			C2D_DrawRectSolid(tx, ty, 0.2f, 80.0f, 60.0f,
-			                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
-			C2D_DrawImageAt(layer[i].img, tx, ty, 0.3f, NULL, 0.25f, 0.25f);
-		}
-
-		for (int i = 0; i < undoCount; i++)
-			C2D_DrawRectSolid(20.0f + i * 10.0f, 210.0f, 0.1f, 6.0f, 14.0f,
-			                  i < undoPos ? C2D_Color32(0x20, 0x20, 0x20, 0xFF)
-			                              : C2D_Color32(0xC0, 0xC0, 0xC0, 0xFF));
-
-		if (xform) C2D_DrawRectSolid(20.0f, 40.0f, 0.1f, 40.0f, 14.0f, C2D_Color32(0xE0, 0x90, 0x20, 0xFF));
-
-		// aviso de exportacao: verde deu certo, vermelho falhou
-		if (flashFrames > 0) {
-			flashFrames--;
-			C2D_DrawRectSolid(20.0f, 20.0f, 0.1f, 40.0f, 14.0f,
-			                  flashOk ? C2D_Color32(0x30, 0xA0, 0x40, 0xFF)
-			                          : C2D_Color32(0xC0, 0x30, 0x30, 0xFF));
-		}
-
-		// ---- tela de baixo: so o canvas, composto pela GPU
-		C2D_TargetClear(bot, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));   // o papel
+		// ---- tela de baixo: o canvas na vista ampliada
+		// Redesenhar as curvas ampliadas custa caro. Sem entrada e sem a vista
+		// ou o cursor andarem, o quadro anterior continua na tela.
+		bool moved = vx != seen[0] || vy != seen[1] || curX != seen[2] || curY != seen[3];
+		seen[0] = vx; seen[1] = vy; seen[2] = curX; seen[3] = curY;
+		if (atHome || vz <= 1 || moved || (hidKeysHeld() | hidKeysUp())) still = 0;
+		else if (still < 100) still++;
+		if (still < 4) {
+		C2D_TargetClear(bot, atHome ? UI_PAPER : UI_WHITE);
 		C2D_SceneBegin(bot);
-		for (int i = 0; i < NLAYERS; i++)
-			C2D_DrawImageAt(layer[i].img, 0.0f, 0.0f, 0.1f + i * 0.1f, NULL, 1.0f, 1.0f);
-		if (selMode || nodeMode) {
-			const Layer *L = &layer[active];
-			clipX0 = clipY0 = 0.0f;
-			clipX1 = CANVAS_W; clipY1 = CANVAS_H;
-			if (selPath >= 0 && selPath < L->paths)
-				drawPathOverlay(&L->path[selPath], 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, false);
-			u32 cc = grabbed ? C2D_Color32(0xFF, 0xC0, 0x20, 0xFF)
-			                 : C2D_Color32(0xFF, 0x30, 0x30, 0xFF);
-			C2D_DrawLine(curX - 7, curY, cc, curX + 7, curY, cc, 1.0f, 0.95f);
-			C2D_DrawLine(curX, curY - 7, cc, curX, curY + 7, cc, 1.0f, 0.95f);
+		if (atHome) {
+			if (!playFile) homeDrawBottom(textBuf);
+		} else {
+			for (int i = 0; i < NLAYERS; i++) {
+				float z = 0.1f + i * 0.1f;
+				// ampliado, o vetor e redesenhado das curvas; durante o
+				// traco vale o bitmap, que e onde o traco cru esta
+				if (vz > 1 && layer[i].kind == LK_VECTOR && !(i == active && pen == 2))
+					for (int k = 0; k < layer[i].paths; k++)
+						drawPathVector(&layer[i].path[k], 0, 0, vx, vy, CANVAS_W / vz, CANVAS_H / vz, vz, z);
+				else
+					C2D_DrawImageAt(layer[i].img, -vx * vz, -vy * vz, z, NULL, vz, vz);
+			}
+			if (selMode || nodeMode) {
+				const Layer *L = &layer[active];
+				clipX0 = vx; clipY0 = vy;
+				clipX1 = vx + CANVAS_W / vz; clipY1 = vy + CANVAS_H / vz;
+				if (selPath >= 0 && selPath < L->paths)
+					drawPathOverlay(&L->path[selPath], 0.0f, 0.0f, vx, vy, vz, vz, false);
+				float sx = (curX - vx) * vz, sy = (curY - vy) * vz;
+				u32 cc = grabbed ? UI_ACCENT : UI_BAD;
+				C2D_DrawLine(sx - 7, sy, cc, sx + 7, sy, cc, 1.0f, 0.95f);
+				C2D_DrawLine(sx, sy - 7, cc, sx, sy + 7, cc, 1.0f, 0.95f);
+			}
+			if (picker) pickerDraw(colH, colS, colV);
+			if (menuOpen) menuDraw(textBuf);
 		}
-		if (picker) pickerDraw(colH, colS, colV);
-		if (menuOpen) menuDraw(textBuf);
+		}
 
 		C3D_FrameEnd(0);
 	}
 
-	if (healthy && projDirty) projDoSave();   // saida pelo menu HOME
+	playStop();
+	if (healthy && !atHome && projDirty) projDoSave();   // saida pelo menu HOME
 
 	for (int i = 0; i < NLAYERS; i++) {
 		C3D_TexDelete(&layer[i].tex);

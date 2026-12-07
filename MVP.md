@@ -942,3 +942,14 @@ Distribuição, que é o que fecha o projeto como portfólio:
   release do GitHub.
 - Tópico de release no GBAtemp.
 - Licença.
+
+## Tela inicial, zoom e time-lapse
+
+Pedidos depois do MVP, feitos. A lupa da tela de cima deu lugar ao zoom na de
+baixo. O time-lapse anexa um quadro RGB565 comprimido por ação, até 3000.
+
+> shortcut: com zoom, as curvas são redesenhadas a cada quadro em que algo
+> muda (cerca de 30 FPS no emulador ao mover). Parado, a tela de baixo não é
+> redesenhada. Se pesar no console, guardar a vista numa textura.
+
+Desenhos gravados antes do time-lapse começam o filme na primeira ação nova.
