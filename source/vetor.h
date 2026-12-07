@@ -32,6 +32,7 @@ typedef struct {
 	u32   rgba;
 	bool  closed;
 	bool  filled;    // so vale com closed
+	u8    group;     // 0 = solto; mesmo numero = mesmo grupo, sempre vizinhos
 } Path;
 
 // ------------------------------------------------------------ geometria
@@ -148,6 +149,7 @@ static bool pathFit(Path *p, const float *x, const float *y, int n,
 	p->n = nodes; p->count = (u16)m;
 	p->width = width; p->rgba = rgba; p->closed = false;
 	p->filled = false;
+	p->group = 0;
 	return true;
 }
 
@@ -521,14 +523,12 @@ static void pathTranslate(Path *p, float dx, float dy)
 	}
 }
 
-// Escala e gira em torno do centro da caixa. A espessura nao escala.
+// Escala e gira em torno de um ponto (em px). A espessura nao escala.
 // shortcut: o arredondamento em 1/8 px acumula a cada passo; se incomodar,
 // guardar os nos originais e aplicar o angulo e a escala somados.
-static void pathTransform(Path *p, float ang, float sc)
+static void pathTransformAbout(Path *p, float px, float py, float ang, float sc)
 {
-	float x0, y0, x1, y1;
-	pathBBox(p, &x0, &y0, &x1, &y1);
-	float cx = (x0 + x1) * 0.5f * SUB, cy = (y0 + y1) * 0.5f * SUB;
+	float cx = px * SUB, cy = py * SUB;
 	float c = cosf(ang) * sc, s = sinf(ang) * sc;
 	for (int i = 0; i < p->count; i++) {
 		Node *n = &p->n[i];
@@ -537,6 +537,14 @@ static void pathTransform(Path *p, float ang, float sc)
 		n->ix = clamp16(c * ix - s * iy);     n->iy = clamp16(s * ix + c * iy);
 		n->ox = clamp16(c * ox - s * oy);     n->oy = clamp16(s * ox + c * oy);
 	}
+}
+
+// Em torno do centro da propria caixa.
+static void pathTransform(Path *p, float ang, float sc)
+{
+	float x0, y0, x1, y1;
+	pathBBox(p, &x0, &y0, &x1, &y1);
+	pathTransformAbout(p, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, ang, sc);
 }
 
 static bool xformSelfTest(void)
@@ -595,6 +603,7 @@ static bool shapeBuild(Path *p, int kind, float x0, float y0, float x1, float y1
 	}
 	p->n = n; p->count = count; p->width = width; p->rgba = rgba;
 	p->closed = kind != SH_LINE; p->filled = false;
+	p->group = 0;
 	return true;
 }
 

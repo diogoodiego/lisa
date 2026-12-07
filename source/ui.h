@@ -1,25 +1,25 @@
-// Icones e legenda dos botoes. Tudo em primitivas: sem fonte de icones nem
-// textura. Uma tinta, um neutro e um destaque em todo o app.
+// Icones, abas, legenda e janela de formas. Tudo em primitivas: sem fonte de
+// icones nem textura.
 #pragma once
 #include <3ds.h>
 #include <citro2d.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "tema.h"
 
-#define UI_INK    C2D_Color32(0x26, 0x24, 0x22, 0xFF)
-#define UI_PAPER  C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF)
-#define UI_LINE   C2D_Color32(0xC4, 0xC0, 0xB8, 0xFF)
-#define UI_WHITE  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF)
-#define UI_ACCENT C2D_Color32(0xD2, 0x62, 0x2E, 0xFF)
-#define UI_OK     C2D_Color32(0x4C, 0x8A, 0x4E, 0xFF)
-#define UI_BAD    C2D_Color32(0xB0, 0x3A, 0x34, 0xFF)
+#define UI_HINT_Y 198    // legenda da aba atual
+#define UI_HINT_H 20
+#define UI_TAB_Y  218    // abas
+#define UI_TAB_H  22
 
 enum {
 	IC_NONE, IC_UNDO, IC_REDO, IC_SIZE, IC_LAYERS, IC_ERASER, IC_PALETTE, IC_SELECT,
 	IC_MENU, IC_ZOOM, IC_PAN, IC_NODES, IC_TRASH, IC_ROTATE, IC_FILL, IC_PLUS,
 	IC_CURVE, IC_LOOP, IC_GRAB, IC_WIDTH, IC_ORDER, IC_BACK, IC_CHECK,
 	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER,
-	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK      // as tres formas ficam juntas
+	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK,     // as tres formas ficam juntas
+	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -90,19 +90,98 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 		ln(x+10,y+12,x+4,y+12,c,z); ln(x+4,y+12,x+1,y+7,c,z); ln(x+1,y+7,x+4,y+2,c,z); break;
 	case IC_LINE: ln(x+2,y+12,x+12,y+2,c,z); C2D_DrawRectSolid(x,y+10,z,3,3,c); C2D_DrawRectSolid(x+11,y,z,3,3,c); break;
 	case IC_LOCK: box(x+2,y+6,10,7,c,z); ln(x+4,y+6,x+4,y+2,c,z); ln(x+4,y+2,x+10,y+2,c,z); ln(x+10,y+2,x+10,y+6,c,z); break;
+	case IC_SHAPES: box(x+1,y+1,8,8,c,z); C2D_DrawCircleSolid(x+9.5f,y+9.5f,z,4.2f,c); break;
+	case IC_LIST: for (int i = 0; i < 3; i++) { C2D_DrawRectSolid(x+1,y+2+i*4,z,2,2,c); ln(x+5,y+3+i*4,x+13,y+3+i*4,c,z); } break;
+	case IC_GROUP: box(x+1,y+1,12,12,c,z); C2D_DrawRectSolid(x+3,y+3,z,5,5,c); C2D_DrawRectSolid(x+7,y+7,z,4,4,c); break;
+	case IC_UNGROUP: box(x+1,y+1,6,6,c,z); box(x+8,y+8,5,5,c,z); break;
 	default: break;
 	}
 }
 
+// Anel do tamanho do traco onde a caneta aperta. Claro por fora e escuro por
+// dentro: aparece sobre qualquer cor.
+static void uiRing(float x, float y, float r, float z)
+{
+	int n = 16 + (int)(r / 4);
+	if (n > 48) n = 48;
+	for (int pass = 0; pass < 2; pass++) {
+		float ax = x + r, ay = y;
+		for (int i = 1; i <= n; i++) {
+			float a = i * 6.2831853f / n, bx = x + r * cosf(a), by = y + r * sinf(a);
+			C2D_DrawLine(ax, ay, pass ? UI_INK : UI_WHITE, bx, by, pass ? UI_INK : UI_WHITE,
+			             pass ? 1.0f : 3.0f, z + pass * 0.005f);
+			ax = bx; ay = by;
+		}
+	}
+}
+
+// Oito pontos em roda; o mais claro anda a cada passo de `phase`.
+static void uiSpinner(float cx, float cy, int phase)
+{
+	uiRound(cx - 26, cy - 26, 52, 52, 12, UI_SURF, 0.98f);
+	for (int i = 0; i < 8; i++) {
+		float a = i * 0.7853982f;
+		int   age = (phase - i) & 7;             // 0 = a cabeca
+		C2D_DrawCircleSolid(cx + 15 * cosf(a), cy + 15 * sinf(a), 0.99f, age == 0 ? 4.0f : 3.0f,
+		                    age == 0 ? UI_TEXT : age < 3 ? UI_MUTED : UI_SURF2);
+	}
+}
+
+static float uiTextW(C2D_TextBuf buf, C2D_Text *t, const char *s, float sc)
+{
+	float w = 0, h = 0;
+	C2D_TextParse(t, buf, s);
+	C2D_TextGetDimensions(t, sc, sc, &w, &h);
+	return w;
+}
+
+static void uiText(const C2D_Text *t, float x, float y, float z, float sc, u32 c)
+{
+	C2D_DrawText(t, C2D_WithColor, x, y, z, sc, sc, c);
+}
+
+// ------------------------------------------------------------------- abas
+//
+// A tela de cima nao tem toque: cada aba mostra o botao que leva ate ela.
+
+enum { TAB_MOVE, TAB_PEN, TAB_ERASE, TAB_SHAPES, TAB_N };
+
+// key[i] == NULL quando, no modo atual, nenhum botao leva aquela aba.
+static void uiTabs(C2D_TextBuf buf, int active, const char *const key[TAB_N])
+{
+	static const char *label[TAB_N] = { "Mover", "Pincel", "Borracha", "Formas" };
+	static const u8    icon[TAB_N]  = { IC_SELECT, IC_PENCIL, IC_ERASER, IC_SHAPES };
+	const float tw = 400.0f / TAB_N, y = UI_TAB_Y;
+
+	C2D_DrawRectSolid(0, y, 0.6f, 400, UI_TAB_H, UI_SURF);
+	for (int i = 0; i < TAB_N; i++) {
+		float x  = i * tw;
+		bool  on = i == active;
+		u32   fg = on ? UI_TEXT : UI_MUTED;
+		if (on) uiRound(x + 3, y + 2, tw - 6, UI_TAB_H - 4, 6, UI_SURF2, 0.62f);
+
+		C2D_Text t, k;
+		float w  = uiTextW(buf, &t, label[i], 0.45f);
+		float kw = key[i] ? uiTextW(buf, &k, key[i], 0.38f) : 0;
+		float cx = x + (tw - (19 + w + (key[i] ? 6 + kw : 0))) / 2;
+		uiIcon(icon[i], cx, y + 4, fg, 0.7f);
+		uiText(&t, cx + 19, y + 4, 0.7f, 0.45f, fg);
+		if (key[i]) uiText(&k, cx + 19 + w + 6, y + 6, 0.7f, 0.38f, UI_MUTED);
+	}
+}
+
+// ---------------------------------------------------------------- legenda
+
 typedef struct { const char *key; u8 icon; } Hint;
 
-// Barra de 24 px: [botao][icone] repetido. O nome do botao e a unica letra.
-static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y)
+// Faixa de [botao][icone] repetido. O nome do botao e a unica letra.
+static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y, float height)
 {
-	C2D_DrawRectSolid(0, y, 0.6f, 400, 24, UI_INK);
+	C2D_DrawRectSolid(0, y, 0.6f, 400, height, UI_BG);
 	C2D_Text t[12];
 	float    w[12], aw[12], kw[12], total = 0;
 	char     dir[12];
+	float    top = y + (height - 14) / 2;
 	if (n > 12) n = 12;
 	// mede tudo antes: a sobra vira espaco igual entre os itens
 	for (int i = 0; i < n; i++) {
@@ -111,31 +190,97 @@ static void uiLegend(C2D_TextBuf buf, const Hint *h, int n, float y)
 		size_t l = strlen(h[i].key);
 		dir[i] = strchr("|=<>", h[i].key[l - 1]) ? h[i].key[l - 1] : 0;
 		snprintf(label, sizeof label, "%.*s", (int)(dir[i] ? l - 1 : l), h[i].key);
-		C2D_TextParse(&t[i], buf, label);
-		float th = 0;
-		w[i] = 0;
-		C2D_TextGetDimensions(&t[i], 0.4f, 0.4f, &w[i], &th);
+		w[i] = uiTextW(buf, &t[i], label, 0.4f);
 		aw[i] = !dir[i] ? 0 : (dir[i] == '<' || dir[i] == '>') ? 7 : 12;
-		kw[i] = w[i] + aw[i] + 4 < 13 ? 13 : w[i] + aw[i] + 4;
-		total += kw[i] + 15;
+		kw[i] = w[i] + aw[i] + 4 < 14 ? 14 : w[i] + aw[i] + 4;
+		total += kw[i] + 16;
 	}
 	float gap = (400 - total) / n, x = gap / 2;
 	for (int i = 0; i < n; i++) {
-		float sx = x, tx = sx + (kw[i] - w[i] - aw[i]) / 2, ax = tx + w[i] + 6, ay = y + 12;
-		C2D_DrawRectSolid(sx, y + 5, 0.65f, kw[i], 14, UI_PAPER);
-		C2D_DrawText(&t[i], C2D_WithColor, tx, y + 6, 0.7f, 0.4f, 0.4f, UI_INK);
+		float sx = x, tx = sx + (kw[i] - w[i] - aw[i]) / 2, ax = tx + w[i] + 6, ay = top + 7;
+		uiRound(sx, top, kw[i], 14, 4, UI_SURF2, 0.65f);
+		uiText(&t[i], tx, top + 1, 0.7f, 0.4f, UI_TEXT);
 		if (dir[i] == '|') {
-			tri(ax, ay - 6, ax - 4, ay - 1, ax + 4, ay - 1, UI_INK, 0.7f);
-			tri(ax, ay + 6, ax - 4, ay + 1, ax + 4, ay + 1, UI_INK, 0.7f);
+			tri(ax, ay - 6, ax - 4, ay - 1, ax + 4, ay - 1, UI_TEXT, 0.7f);
+			tri(ax, ay + 6, ax - 4, ay + 1, ax + 4, ay + 1, UI_TEXT, 0.7f);
 		} else if (dir[i] == '=') {
-			tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, UI_INK, 0.7f);
-			tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, UI_INK, 0.7f);
+			tri(ax - 6, ay, ax - 1, ay - 4, ax - 1, ay + 4, UI_TEXT, 0.7f);
+			tri(ax + 6, ay, ax + 1, ay - 4, ax + 1, ay + 4, UI_TEXT, 0.7f);
 		} else if (dir[i] == '<') {
-			tri(ax - 5, ay, ax, ay - 4, ax, ay + 4, UI_INK, 0.7f);
+			tri(ax - 5, ay, ax, ay - 4, ax, ay + 4, UI_TEXT, 0.7f);
 		} else if (dir[i] == '>') {
-			tri(ax, ay, ax - 5, ay - 4, ax - 5, ay + 4, UI_INK, 0.7f);
+			tri(ax, ay, ax - 5, ay - 4, ax - 5, ay + 4, UI_TEXT, 0.7f);
 		}
-		uiIcon(h[i].icon, sx + kw[i] + 1, y + 5, UI_PAPER, 0.7f);
-		x += kw[i] + 15 + gap;
+		uiIcon(h[i].icon, sx + kw[i] + 2, top, UI_MUTED, 0.7f);
+		x += kw[i] + 16 + gap;
+	}
+}
+
+// ------------------------------------------------- janela de formas (baixo)
+
+#define SHW_X      20
+#define SHW_Y      40
+#define SHW_W      280
+#define SHW_H      160
+#define SHW_CARD_X 32        // tres cartoes, na ordem de SH_RECT..SH_LINE
+#define SHW_CARD_Y 70
+#define SHW_CARD_W 80
+#define SHW_CARD_H 76
+#define SHW_STEP   88
+#define SHW_SEG_Y  158       // contorno | preenchido
+#define SHW_SEG_W  128
+#define SHW_SEG_H  30
+
+enum { SHW_OUTSIDE = -1, SHW_NONE, SHW_OUTLINE = SH_N, SHW_FILLED };
+
+// Devolve a forma tocada (SH_RECT..SH_LINE) ou um SHW_*.
+static int shapeWinHit(int x, int y)
+{
+	if (x < SHW_X || x >= SHW_X + SHW_W || y < SHW_Y || y >= SHW_Y + SHW_H)
+		return SHW_OUTSIDE;
+	if (y >= SHW_CARD_Y && y < SHW_CARD_Y + SHW_CARD_H)
+		for (int i = 0; i < SH_N - 1; i++)
+			if (x >= SHW_CARD_X + i * SHW_STEP && x < SHW_CARD_X + i * SHW_STEP + SHW_CARD_W)
+				return SH_RECT + i;
+	if (y >= SHW_SEG_Y && y < SHW_SEG_Y + SHW_SEG_H && x >= SHW_CARD_X && x < SHW_CARD_X + 2 * SHW_SEG_W)
+		return x < SHW_CARD_X + SHW_SEG_W ? SHW_OUTLINE : SHW_FILLED;
+	return SHW_NONE;
+}
+
+static void shapeWinDraw(C2D_TextBuf buf, int sel, bool filled)
+{
+	static const char *name[SH_N - 1] = { "Ret\xC3\xA2ngulo", "Elipse", "Linha" };
+	C2D_Text t;
+
+	C2D_DrawRectSolid(0, 0, 0.92f, 320, 240, UI_SCRIM);
+	uiRound(SHW_X, SHW_Y, SHW_W, SHW_H, 12, UI_SURF, 0.93f);
+	uiTextW(buf, &t, "Formas", 0.5f);
+	uiText(&t, SHW_CARD_X, SHW_Y + 8, 0.96f, 0.5f, UI_TEXT);
+
+	for (int i = 0; i < SH_N - 1; i++) {
+		float x = SHW_CARD_X + i * SHW_STEP, y = SHW_CARD_Y, cx = x + SHW_CARD_W / 2, cy = y + 30;
+		bool  on = sel == SH_RECT + i;
+		u32   bg = on ? UI_TEXT : UI_SURF2, fg = on ? UI_BG : UI_TEXT;
+		uiRound(x, y, SHW_CARD_W, SHW_CARD_H, 8, bg, 0.94f);
+		if (i == 0) {
+			C2D_DrawRectSolid(cx - 18, cy - 14, 0.95f, 36, 28, fg);
+			if (!filled) C2D_DrawRectSolid(cx - 16, cy - 12, 0.955f, 32, 24, bg);
+		} else if (i == 1) {
+			C2D_DrawEllipseSolid(cx - 18, cy - 16, 0.95f, 36, 32, fg);
+			if (!filled) C2D_DrawEllipseSolid(cx - 16, cy - 14, 0.955f, 32, 28, bg);
+		} else {
+			C2D_DrawLine(cx - 15, cy + 14, fg, cx + 15, cy - 14, fg, 2.0f, 0.95f);
+		}
+		float w = uiTextW(buf, &t, name[i], 0.45f);
+		uiText(&t, cx - w / 2, y + 55, 0.96f, 0.45f, fg);
+	}
+
+	uiRound(SHW_CARD_X, SHW_SEG_Y, 2 * SHW_SEG_W, SHW_SEG_H, 8, UI_BG, 0.94f);
+	uiRound(SHW_CARD_X + (filled ? SHW_SEG_W : 0) + 3, SHW_SEG_Y + 3, SHW_SEG_W - 6, SHW_SEG_H - 6, 6,
+	        UI_SURF2, 0.95f);
+	for (int i = 0; i < 2; i++) {
+		float w = uiTextW(buf, &t, i ? "Preenchido" : "Contorno", 0.45f);
+		uiText(&t, SHW_CARD_X + i * SHW_SEG_W + (SHW_SEG_W - w) / 2, SHW_SEG_Y + 8, 0.96f, 0.45f,
+		       (i == 1) == filled ? UI_TEXT : UI_MUTED);
 	}
 }

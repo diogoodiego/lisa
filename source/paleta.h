@@ -3,6 +3,7 @@
 #include <3ds.h>
 #include <citro2d.h>
 #include <math.h>
+#include "tema.h"
 
 // Layout do modal, em pixels de canvas (320x240)
 #define PK_X   20
@@ -119,8 +120,8 @@ static int pickerTouch(int x, int y, float *h, float *s, float *v, int *opacity,
 
 static void pickerDraw(float h, float s, float v, int opacity, int radius)
 {
-	C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(0, 0, 0, 0x90));
-	C2D_DrawRectSolid(PK_X, PK_Y, 0.55f, PK_W, PK_H, C2D_Color32(0x28, 0x26, 0x24, 0xFF));
+	C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, UI_SCRIM);
+	uiRound(PK_X, PK_Y, PK_W, PK_H, 12, UI_SURF, 0.55f);
 
 	// Quadrado saturacao x valor: um quad com cor por canto resolve inteiro
 	u32 pure  = c2d_of(hsv2rgb(h, 1.0f, 1.0f));
@@ -143,18 +144,16 @@ static void pickerDraw(float h, float s, float v, int opacity, int radius)
 	float hy = HU_Y + (h / 360.0f) * (HU_H - 1);
 	C2D_DrawRectSolid(HU_X - 3, hy - 2, 0.65f, HU_W + 6, 4, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
 
-	C2D_DrawRectSolid(PV_X - 2, PV_Y - 2, 0.6f, PV_SZ + 4, PV_SZ + 4,
-	                  C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+	uiRound(PV_X - 2, PV_Y - 2, PV_SZ + 4, PV_SZ + 4, 4, UI_TRACK, 0.6f);
 	C2D_DrawRectSolid(PV_X, PV_Y, 0.65f, PV_SZ, PV_SZ, c2d_of(hsv2rgb(h, s, v)));
 
 	// espessura: a cunha mostra o traco engrossando; o campo abre o teclado
-	u32 paper = C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF), dim = C2D_Color32(0x6A, 0x66, 0x60, 0xFF);
-	C2D_DrawLine(30, WI_Y + 5, paper, 44, WI_Y + 5, paper, 1.0f, 0.6f);
-	C2D_DrawLine(30, WI_Y + 14, paper, 44, WI_Y + 14, paper, 5.0f, 0.6f);
-	C2D_DrawTriangle(WI_X, WI_Y + 10, dim, WI_X + WI_W, WI_Y + 2, dim, WI_X + WI_W, WI_Y + 18, dim, 0.6f);
+	C2D_DrawLine(30, WI_Y + 5, UI_MUTED, 44, WI_Y + 5, UI_MUTED, 1.0f, 0.6f);
+	C2D_DrawLine(30, WI_Y + 14, UI_MUTED, 44, WI_Y + 14, UI_MUTED, 5.0f, 0.6f);
+	C2D_DrawTriangle(WI_X, WI_Y + 10, UI_TRACK, WI_X + WI_W, WI_Y + 2, UI_TRACK, WI_X + WI_W, WI_Y + 18, UI_TRACK, 0.6f);
 	float kx = WI_X + (radius - 1) * (float)(WI_W - 1) / (WI_MAXR - 1);
-	C2D_DrawRectSolid(kx - 3, WI_Y, 0.65f, 6, WI_H, C2D_Color32(0xD2, 0x62, 0x2E, 0xFF));
-	C2D_DrawRectSolid(NUM_X, WI_Y, 0.6f, NUM_W, WI_H, paper);
+	C2D_DrawRectSolid(kx - 3, WI_Y, 0.65f, 6, WI_H, UI_TEXT);
+	uiRound(NUM_X, WI_Y, NUM_W, WI_H, 4, UI_SURF2, 0.6f);
 
 	// opacidade: do transparente ao cheio, sobre branco
 	u32 full = c2d_of(hsv2rgb(h, s, v));
@@ -162,17 +161,18 @@ static void pickerDraw(float h, float s, float v, int opacity, int radius)
 	C2D_DrawRectSolid(OP_X, OP_Y, 0.6f, OP_W, OP_H, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
 	C2D_DrawRectangle(OP_X, OP_Y, 0.62f, OP_W, OP_H, none, full, none, full);
 	C2D_DrawRectSolid(OP_X + opacity * (OP_W - 1) / 255 - 2, OP_Y - 3, 0.65f, 4, OP_H + 6,
-	                  C2D_Color32(0x80, 0x80, 0x80, 0xFF));
+	                  UI_MUTED);
 
 	// conta-gotas
-	u32 ink = C2D_Color32(0x26, 0x24, 0x22, 0xFF);
-	C2D_DrawRectSolid(DR_X, DR_Y, 0.6f, DR_W, DR_H, C2D_Color32(0xE8, 0xE4, 0xDC, 0xFF));
-	C2D_DrawLine(DR_X + 11, DR_Y + 29, ink, DR_X + 25, DR_Y + 15, ink, 4.0f, 0.65f);
-	C2D_DrawCircleSolid(DR_X + 27, DR_Y + 13, 0.65f, 5.0f, ink);
+	uiRound(DR_X, DR_Y, DR_W, DR_H, 8, UI_SURF2, 0.6f);
+	C2D_DrawLine(DR_X + 11, DR_Y + 29, UI_TEXT, DR_X + 25, DR_Y + 15, UI_TEXT, 4.0f, 0.65f);
+	C2D_DrawCircleSolid(DR_X + 27, DR_Y + 13, 0.65f, 5.0f, UI_TEXT);
 
 	for (int i = 0; i < 16; i++) {
 		int sx = SW_X + (i % 8) * SW_W, sy = SW_Y + (i / 8) * (SW_H + 2);
-		C2D_DrawRectSolid(sx, sy, 0.6f, SW_W - 2, SW_H - 2,
+		// moldura: sem ela o preto some no fundo escuro
+		C2D_DrawRectSolid(sx, sy, 0.6f, SW_W - 2, SW_H - 2, UI_TRACK);
+		C2D_DrawRectSolid(sx + 1, sy + 1, 0.61f, SW_W - 4, SW_H - 4,
 		                  c2d_of(hsv2rgb(swatch[i][0], swatch[i][1], swatch[i][2])));
 	}
 }

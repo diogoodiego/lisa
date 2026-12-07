@@ -14,7 +14,8 @@
 static char files[FILES_MAX][NAME_LEN + 1];
 static int  nFiles, fileSel, fileTop;
 static char curName[NAME_LEN + 1];
-static bool previewOk, askDelete;
+static bool previewOk, askDelete, askNew;
+static u8   newKind = LK_RASTER;      // marcado na janela de desenho novo
 
 static void filePath(char *out, size_t n, const char *name, const char *ext)
 {
@@ -58,8 +59,10 @@ static void docReset(void)
 		for (int y = 0; y < CANVAS_H; y++) memset(layer[i].px + y * TEX_W, 0, CANVAS_W * 4);
 	}
 	setActive(0);
-	selMode = nodeMode = xform = drag = picker = eraser = dropper = stroking = false;
-	selPath = nodeIdx = rz = pickSel = -1;
+	selMode = nodeMode = xform = drag = picker = eraser = dropper = stroking = shapeWin = false;
+	moveFrom = -1;
+	selPath = nodeIdx = rz = pickSel = retap = -1;
+	elemOpen = false;
 	tool = SH_BRUSH;
 	grabbed = hover = 0;
 	vz = 1; vx = vy = 0;
@@ -89,7 +92,9 @@ static bool projDoSave(void)
 	if (!raw) return false;
 	char path[96];
 	filePath(path, sizeof path, curName, "ilu");
-	bool ok = projWrite(path, raw, len, CANVAS_W, CANVAS_H, NLAYERS, active);
+	// no modo mover a camada ativa pode ser emprestada: grava a de quem desenha
+	bool ok = projWrite(path, raw, len, CANVAS_W, CANVAS_H, NLAYERS,
+	                    moveFrom >= 0 ? moveFrom : active);
 	free(raw);
 	if (ok) projDirty = false;
 	return ok;
@@ -126,11 +131,13 @@ static bool freeProjName(char *out, size_t n)
 	return false;
 }
 
-static bool docNew(void)
+// `kind` vale para as tres camadas; o menu ainda troca a de uma camada vazia.
+static bool docNew(u8 kind)
 {
 	char name[NAME_LEN + 1], tl[96];
 	if (nFiles >= FILES_MAX || !freeProjName(name, sizeof name)) return false;
 	docReset();
+	for (int i = 0; i < NLAYERS; i++) layer[i].kind = kind;
 	snprintf(curName, sizeof curName, "%s", name);
 	filePath(tl, sizeof tl, name, "tl");
 	remove(tl);                       // sobra de um desenho apagado
@@ -337,6 +344,24 @@ static bool homeInput(u32 kDown, bool *open)
 		if (yes || no) askDelete = false;
 		return true;
 	}
+	if (askNew) {
+		int pick = -1;
+		if (kDown & (KEY_DLEFT | KEY_DRIGHT)) newKind = newKind == LK_RASTER ? LK_VECTOR : LK_RASTER;
+		if (kDown & KEY_A) pick = newKind;
+		if (kDown & KEY_B) askNew = false;
+		if (kDown & KEY_TOUCH) {
+			if (t.py >= 90 && t.py < 170 && t.px >= 40 && t.px < 155)       pick = LK_RASTER;
+			else if (t.py >= 90 && t.py < 170 && t.px >= 165 && t.px < 280) pick = LK_VECTOR;
+			else if (t.px < 24 || t.px >= 296 || t.py < 48 || t.py >= 188)  askNew = false;
+		}
+		if (pick >= 0) {
+			askNew = false;
+			newKind = pick;
+			*open = docNew(pick);
+			if (!*open) { flashOk = false; flashFrames = 90; }
+		}
+		return true;
+	}
 	if (kDown & KEY_START) return false;
 	if (kDown & KEY_DUP)   filesSelect(fileSel - 1);
 	if (kDown & KEY_DDOWN) filesSelect(fileSel + 1);
@@ -361,7 +386,7 @@ static bool homeInput(u32 kDown, bool *open)
 
 	bool ok = true;
 	switch (act) {
-	case HA_NEW:    ok = docNew(); *open = ok; break;
+	case HA_NEW:    askNew = true; break;
 	case HA_OPEN:   ok = previewOk; *open = ok; break;
 	case HA_COPY:   ok = fileDuplicate(); break;
 	case HA_RENAME: ok = fileRename(); break;
@@ -386,7 +411,7 @@ static void homeDrawTop(C2D_TextBuf buf)
 	if (playFile) {
 		C2D_DrawImageAt(playImg, 56, 0, 0.2f, NULL, 0.9f, 0.9f);
 		const Hint h[] = { { "A", playPaused ? IC_PLAY : IC_PAUSE }, { "B", IC_BACK } };
-		uiLegend(buf, h, 2, 216);
+		uiLegend(buf, h, 2, 216, 24);
 		return;
 	}
 	if (previewOk)
@@ -396,7 +421,7 @@ static void homeDrawTop(C2D_TextBuf buf)
 		text(buf, nFiles ? "Arquivo ilegivel" : "Nenhum desenho ainda", 130, 98, 0.3f, UI_INK);
 	static const Hint h[] = { { "A", IC_OPEN }, { "Y", IC_PLUS }, { "L", IC_COPY }, { "SEL", IC_PENCIL },
 	                          { "X", IC_TRASH }, { "R", IC_PLAY }, { "ST", IC_POWER } };
-	uiLegend(buf, h, 7, 216);
+	uiLegend(buf, h, 7, 216, 24);
 }
 
 static void homeDrawBottom(C2D_TextBuf buf)
@@ -404,22 +429,37 @@ static void homeDrawBottom(C2D_TextBuf buf)
 	for (int r = 0; r < ROWS && fileTop + r < nFiles; r++) {
 		int  i  = fileTop + r;
 		bool on = i == fileSel;
-		C2D_DrawRectSolid(0, r * 40, 0.1f, 320, 39, on ? UI_ACCENT : UI_WHITE);
-		text(buf, files[i], 14, r * 40 + 11, 0.2f, on ? UI_WHITE : UI_INK);
-		if (on) uiIcon(IC_OPEN, 292, r * 40 + 13, UI_WHITE, 0.3f);
+		uiRound(4, r * 40 + 2, 312, 36, 8, on ? UI_SURF2 : UI_SURF, 0.1f);
+		text(buf, files[i], 14, r * 40 + 11, 0.2f, on ? UI_TEXT : UI_MUTED);
+		if (on) uiIcon(IC_OPEN, 292, r * 40 + 13, UI_TEXT, 0.3f);
 	}
-	if (!nFiles) uiIcon(IC_PLUS, 153, 90, UI_INK, 0.2f);
+	if (!nFiles) uiIcon(IC_PLUS, 153, 90, UI_MUTED, 0.2f);
 	static const u8 icon[HA_N] = { IC_PLUS, IC_OPEN, IC_COPY, IC_PENCIL, IC_TRASH, IC_PLAY };
-	C2D_DrawRectSolid(0, 200, 0.4f, 320, 40, UI_INK);
+	C2D_DrawRectSolid(0, 200, 0.4f, 320, 40, UI_SURF);
 	for (int i = 0; i < HA_N; i++)
-		uiIcon(icon[i], i * (320 / HA_N) + 20, 213, UI_PAPER, 0.5f);
+		uiIcon(icon[i], i * (320 / HA_N) + 20, 213, UI_TEXT, 0.5f);
+	if (askNew) {
+		C2D_DrawRectSolid(0, 0, 0.6f, 320, 240, UI_SCRIM);
+		uiRound(24, 48, 272, 140, 16, UI_SURF, 0.7f);
+		text(buf, "Novo desenho", 40, 60, 0.75f, UI_TEXT);
+		for (int k = 0; k < 2; k++) {
+			bool  on = newKind == (k ? LK_VECTOR : LK_RASTER);
+			float x = 40 + k * 125;
+			u32   fg = on ? UI_BG : UI_TEXT;
+			uiRound(x, 90, 115, 80, 8, on ? UI_TEXT : UI_SURF2, 0.75f);
+			uiIcon(k ? IC_NODES : IC_PENCIL, x + 50, 102, fg, 0.8f);
+			text(buf, k ? "Vetor" : "Raster", x + 36, 124, 0.8f, fg);
+			text(buf, k ? "curvas" : "pixels", x + 36, 145, 0.8f, on ? UI_BG : UI_MUTED);
+		}
+	}
 	if (askDelete) {
-		C2D_DrawRectSolid(30, 60, 0.7f, 260, 125, UI_INK);
-		text(buf, "Apagar este desenho?", 60, 72, 0.75f, UI_PAPER);
-		text(buf, files[fileSel], 60, 98, 0.75f, UI_WHITE);
-		C2D_DrawRectSolid(60, 130, 0.75f, 90, 40, UI_BAD);
-		uiIcon(IC_TRASH, 98, 143, UI_WHITE, 0.8f);
-		C2D_DrawRectSolid(170, 130, 0.75f, 90, 40, UI_PAPER);
-		uiIcon(IC_BACK, 208, 143, UI_INK, 0.8f);
+		C2D_DrawRectSolid(0, 0, 0.6f, 320, 240, UI_SCRIM);
+		uiRound(30, 60, 260, 125, 16, UI_SURF, 0.7f);
+		text(buf, "Apagar este desenho?", 60, 72, 0.75f, UI_TEXT);
+		text(buf, files[fileSel], 60, 98, 0.75f, UI_MUTED);
+		uiRound(60, 130, 90, 40, 8, UI_BAD, 0.75f);
+		uiIcon(IC_TRASH, 98, 143, UI_TEXT, 0.8f);
+		uiRound(170, 130, 90, 40, 8, UI_SURF2, 0.75f);
+		uiIcon(IC_BACK, 208, 143, UI_TEXT, 0.8f);
 	}
 }

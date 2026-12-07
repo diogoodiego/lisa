@@ -1,0 +1,225 @@
+// Lista de elementos da camada vetorial (L + Y): marcar, agrupar, separar,
+// reordenar e apagar. Incluido por main.c depois de home.h, que traz text().
+#pragma once
+
+#define EL_ROWS 5
+#define EL_TOP  30       // primeira linha
+#define EL_STEP 34
+#define EL_BAR  202      // barra de acoes
+#define EL_BTN  64
+#define EL_THUMB_MAX 12  // um grupo enorme nao estoura a fila da GPU
+
+// Uma linha por unidade (caminho solto ou grupo), de cima para baixo. O
+// indice guardado e o do primeiro caminho dela.
+static u16  elUnit[PATHS_MAX];
+static int  elN, elSel, elScroll;
+static bool elMark[PATHS_MAX];       // por caminho
+
+// Refaz as linhas, poe o foco na unidade do caminho `focus` e limpa as marcas.
+static void elemRebuild(int focus)
+{
+	const Layer *L = &layer[active];
+	elN = 0;
+	memset(elMark, 0, sizeof elMark);
+	for (int i = L->paths - 1; i >= 0; ) {
+		int a, b;
+		unitRange(L, i, &a, &b);
+		if (focus >= a && focus < b) elSel = elN;
+		elUnit[elN++] = a;
+		i = a - 1;
+	}
+	if (elSel >= elN) elSel = elN - 1;
+	if (elSel < 0) elSel = 0;
+	if (elSel < elScroll) elScroll = elSel;
+	if (elSel >= elScroll + EL_ROWS) elScroll = elSel - EL_ROWS + 1;
+	if (elScroll > elN - EL_ROWS) elScroll = elN - EL_ROWS;
+	if (elScroll < 0) elScroll = 0;
+}
+
+// Abre a partir de qualquer ferramenta; entra no mover, que e onde a selecao
+// feita na lista continua valendo.
+static void elemShow(void)
+{
+	if (nodeMode) { nodeMode = false; selMode = true; nodeIdx = -1; bakeLayer(active); }
+	if (!selMode) moveEnter();
+	if (!selMode) return;              // nao ha camada vetorial
+	elemOpen = true;
+	grabbed = GRAB_NONE;
+	armed = false;
+	retap = rz = -1;
+	elSel = elScroll = 0;
+	elemRebuild(selPath);
+}
+
+static void elemClose(void)
+{
+	Layer *L = &layer[active];
+	elemOpen = false;
+	xform = false;
+	selPath = elN ? elUnit[elSel] : -1;
+	if (selPath >= 0) {                // a vista ampliada vai ate o escolhido
+		float b[4];
+		unitBBox(L, selPath, b);
+		curX = fminf(fmaxf((b[0] + b[2]) / 2, 0), CANVAS_W - 1);
+		curY = fminf(fmaxf((b[1] + b[3]) / 2, 0), CANVAS_H - 1);
+	}
+}
+
+static bool elemMarked(int row)
+{
+	return elMark[elUnit[row]];
+}
+
+static void elemToggle(int row)
+{
+	const Layer *L = &layer[active];
+	int a, b;
+	unitRange(L, elUnit[row], &a, &b);
+	bool on = !elMark[a];
+	for (int i = a; i < b; i++) elMark[i] = on;
+}
+
+// As acoes valem para os marcados; sem nenhum, para a linha em foco.
+static void elemTargets(bool *mark)
+{
+	const Layer *L = &layer[active];
+	bool any = false;
+	for (int i = 0; i < L->paths; i++) any = any || elMark[i];
+	for (int i = 0; i < L->paths; i++)
+		mark[i] = any ? elMark[i] : inUnit(L, i, elUnit[elSel]);
+}
+
+enum { EA_GROUP, EA_UNGROUP, EA_UP, EA_DOWN, EA_DELETE, EA_N };
+
+static void elemAction(int act)
+{
+	static bool mark[PATHS_MAX];
+	if (!elN) return;
+	int  focus = elUnit[elSel];
+	bool ok = true;
+
+	if (act == EA_UP || act == EA_DOWN) {
+		focus = unitMove(focus, act == EA_UP ? 1 : -1);
+	} else {
+		elemTargets(mark);
+		if (act == EA_GROUP) {
+			int at = pathsGroup(mark);
+			ok = at >= 0;
+			if (ok) focus = at;
+		} else if (act == EA_UNGROUP) {
+			ok = pathsUngroup(mark);
+		} else {
+			pathsDelete(mark);
+			focus = -1;                // o foco fica na mesma altura
+		}
+	}
+	if (!ok) { flashOk = false; flashFrames = 60; return; }
+	elemRebuild(focus);
+}
+
+static void elemInput(u32 kDown)
+{
+	if (kDown & (KEY_B | KEY_START)) { elemClose(); return; }
+	if (elN && (kDown & KEY_DUP))   elSel = (elSel + elN - 1) % elN;
+	if (elN && (kDown & KEY_DDOWN)) elSel = (elSel + 1) % elN;
+	if (elSel < elScroll) elScroll = elSel;
+	if (elSel >= elScroll + EL_ROWS) elScroll = elSel - EL_ROWS + 1;
+
+	if (elN && (kDown & KEY_A)) elemToggle(elSel);
+	if (kDown & KEY_Y)      elemAction(EA_GROUP);
+	if (kDown & KEY_SELECT) elemAction(EA_UNGROUP);
+	if (kDown & KEY_R)      elemAction(EA_UP);
+	if (kDown & KEY_L)      elemAction(EA_DOWN);
+	if (kDown & KEY_X)      elemAction(EA_DELETE);
+
+	if (!(kDown & KEY_TOUCH)) return;
+	touchPosition t;
+	hidTouchRead(&t);
+	if (t.py >= EL_BAR) {
+		elemAction(t.px / EL_BTN < EA_N ? t.px / EL_BTN : EA_N - 1);
+	} else if (t.py < EL_TOP) {
+		if (t.px >= 280) elemClose();
+	} else {
+		int row = elScroll + (t.py - EL_TOP) / EL_STEP;
+		if (row >= elN || row >= elScroll + EL_ROWS) return;
+		if (t.px < 40)         elemToggle(row);      // a caixinha marca
+		else if (row == elSel) elemClose();          // tocar de novo escolhe
+		else                   elSel = row;
+	}
+}
+
+// Miniatura da unidade num quadro branco de 34x28.
+static void elemThumb(const Layer *L, int first, float x, float y)
+{
+	int a, e;
+	unitRange(L, first, &a, &e);
+	float b[4];
+	unitBBox(L, first, b);
+	float w = b[2] - b[0] + 4, h = b[3] - b[1] + 4;
+	float sc = fminf(fminf(30.0f / w, 24.0f / h), 1.0f);
+	float rw = 30 / sc, rh = 24 / sc;
+	C2D_DrawRectSolid(x, y, 0.3f, 34, 28, UI_WHITE);
+	for (int i = a; i < e && i < a + EL_THUMB_MAX; i++) {
+		Path p = L->path[i];                     // mesma forma, traco visivel
+		float min = 1.8f / sc;
+		if (p.width < min) p.width = min > 255 ? 255 : (u8)min;
+		drawPathVector(&p, x + 2, y + 2, (b[0] + b[2]) / 2 - rw / 2, (b[1] + b[3]) / 2 - rh / 2,
+		               rw, rh, sc, 0.4f);
+	}
+}
+
+static void elemDraw(C2D_TextBuf buf)
+{
+	const Layer *L = &layer[active];
+	char s[32];
+	C2D_DrawRectSolid(0, 0, 0.05f, CANVAS_W, CANVAS_H, UI_BG);
+	snprintf(s, sizeof s, "Elementos da camada %d", active + 1);
+	text(buf, s, 10, 7, 0.2f, UI_TEXT);
+	uiRound(284, 4, 30, 22, 6, UI_SURF2, 0.1f);
+	uiIcon(IC_BACK, 292, 8, UI_TEXT, 0.2f);
+
+	if (!elN) text(buf, "Nenhum elemento", 98, 100, 0.2f, UI_MUTED);
+	for (int r = 0; r < EL_ROWS && elScroll + r < elN; r++) {
+		int   row = elScroll + r, a, e;
+		float y = EL_TOP + r * EL_STEP;
+		bool  on = row == elSel;
+		unitRange(L, elUnit[row], &a, &e);
+		uiRound(4, y + 1, 312, EL_STEP - 2, 8, on ? UI_SURF2 : UI_SURF, 0.1f);
+		uiRound(12, y + 9, 16, 16, 4, elemMarked(row) ? UI_TEXT : UI_TRACK, 0.2f);
+		if (elemMarked(row)) uiIcon(IC_CHECK, 13, y + 10, UI_BG, 0.3f);
+		elemThumb(L, a, 40, y + 3);
+		if (L->path[a].group) snprintf(s, sizeof s, "Grupo de %d", e - a);
+		else                  snprintf(s, sizeof s, "Elemento %d", a + 1);
+		text(buf, s, 84, y + 8, 0.2f, on ? UI_TEXT : UI_MUTED);
+		if (L->path[a].group) uiIcon(IC_GROUP, 292, y + 10, UI_MUTED, 0.3f);
+	}
+	// onde a lista esta, quando nao cabe inteira
+	if (elN > EL_ROWS) {
+		float h = (float)EL_ROWS * EL_STEP;
+		C2D_DrawRectSolid(317, EL_TOP + h * elScroll / elN, 0.3f, 3, h * EL_ROWS / elN, UI_MUTED);
+	}
+
+	static const char *name[EA_N] = { "Agrupar", "Separar", "Subir", "Descer", "Apagar" };
+	static const u8    icon[EA_N] = { IC_GROUP, IC_UNGROUP, IC_ORDER, IC_LAYERS, IC_TRASH };
+	C2D_DrawRectSolid(0, EL_BAR, 0.1f, CANVAS_W, CANVAS_H - EL_BAR, UI_SURF);
+	for (int i = 0; i < EA_N; i++) {
+		C2D_Text t;
+		float w = uiTextW(buf, &t, name[i], 0.4f);
+		uiIcon(icon[i], i * EL_BTN + (EL_BTN - 14) / 2, EL_BAR + 5, UI_TEXT, 0.3f);
+		uiText(&t, i * EL_BTN + (EL_BTN - w) / 2, EL_BAR + 22, 0.3f, 0.4f, UI_MUTED);
+	}
+	if (flashFrames > 0 && !flashOk) C2D_DrawRectSolid(260, 10, 0.5f, 18, 8, UI_BAD);
+}
+
+// Na tela de cima: caixa em volta do que esta em foco e do que esta marcado.
+static void elemDrawTop(float k)
+{
+	const Layer *L = &layer[active];
+	for (int row = 0; row < elN; row++) {
+		if (row != elSel && !elemMarked(row)) continue;
+		float b[4];
+		unitBBox(L, elUnit[row], b);
+		box(b[0] * k, b[1] * k, (b[2] - b[0]) * k, (b[3] - b[1]) * k,
+		    row == elSel ? UI_ACCENT : UI_OK, 0.45f);
+	}
+}
