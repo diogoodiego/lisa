@@ -204,6 +204,7 @@ static u8    undoKind[UNDO_MAX];
 static Node *undoNodes[UNDO_MAX];
 static u16   undoNodeN[UNDO_MAX];
 static s16   undoNodeI[UNDO_MAX];
+static u8    undoClosed[UNDO_MAX];
 
 static void undoRelease(int i)
 {
@@ -226,6 +227,7 @@ static int undoSlot(void)
 		memmove(&undoNodes[0], &undoNodes[1], (undoSlots - 1) * sizeof(Node *));
 		memmove(&undoNodeN[0], &undoNodeN[1], (undoSlots - 1) * sizeof(u16));
 		memmove(&undoNodeI[0], &undoNodeI[1], (undoSlots - 1) * sizeof(s16));
+		memmove(&undoClosed[0], &undoClosed[1], (undoSlots - 1) * sizeof(u8));
 		undoBuf[undoSlots - 1] = oldestBuf;
 		undoNodes[undoSlots - 1] = NULL;
 		undoCount--;
@@ -265,6 +267,7 @@ static void undoPushNodes(int pi)
 	undoNodes[i] = cp;
 	undoNodeN[i] = p->count;
 	undoNodeI[i] = (s16)pi;
+	undoClosed[i] = p->closed;
 	undoPos = undoCount;
 }
 
@@ -290,6 +293,7 @@ static void undoStep(int at)
 			Node *cn = p->n;  u16 cc = p->count;
 			p->n = undoNodes[at];  p->count = undoNodeN[at];
 			undoNodes[at] = cn;    undoNodeN[at] = cc;
+			bool cl = p->closed; p->closed = undoClosed[at]; undoClosed[at] = cl;
 			bakeLayer(li);
 		}
 		break;
@@ -347,11 +351,12 @@ static void bakePath(int li, const Path *p)
 	float ax, ay;
 	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
 	stamp((int)(ax + 0.5f), (int)(ay + 0.5f));
-	for (int s = 0; s + 1 < p->count; s++) {
-		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
+		int st = bezierSteps(na, nb);
 		for (int k = 1; k <= st; k++) {
 			float bx, by;
-			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			bezierPoint(na, nb, (float)k / st, &bx, &by);
 			segment(ax, ay, bx, by);
 			ax = bx; ay = by;
 		}
@@ -478,11 +483,12 @@ static void drawPathOverlay(const Path *p, float ox, float oy,
 	u32 hl  = C2D_Color32(0xFF, 0xC0, 0x20, 0xFF);
 
 	float ax = 0, ay = 0; bool first = true;
-	for (int s = 0; s + 1 < p->count; s++) {
-		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
+		int st = bezierSteps(na, nb);
 		for (int k = 0; k <= st; k++) {
 			float bx, by;
-			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			bezierPoint(na, nb, (float)k / st, &bx, &by);
 			if (!first && (inClip(ax, ay) || inClip(bx, by)))
 				C2D_DrawLine(WX(ax), WY(ay), cy_, WX(bx), WY(by), cy_, 1.5f, z);
 			ax = bx; ay = by; first = false;
@@ -664,6 +670,7 @@ static void sampAdd(float x, float y)
 static void vectorCommit(void)
 {
 	Layer *L = &layer[active];
+	u16 before = L->paths;
 	if (sampN >= 2 && L->paths < PATHS_MAX) {
 		for (int i = L->paths; i < L->pathsHi; i++) pathFree(&L->path[i]);
 		L->pathsHi = L->paths;                      // o refazer pendente morre aqui
@@ -673,6 +680,8 @@ static void vectorCommit(void)
 			L->pathsHi = L->paths;
 		}
 	}
+	// toque parado nao vira caminho: tira o passo de desfazer vazio
+	if (L->paths == before && undoPos > 0) undoPos = --undoCount;
 	bakeLayer(active);
 	sampN = 0;
 }
@@ -906,6 +915,7 @@ int main(void)
 	if (healthy) healthy = eraserSelfTest();
 	if (healthy) healthy = vetorSelfTest();
 	if (healthy) healthy = pickSelfTest();
+	if (healthy) healthy = editSelfTest();
 	if (healthy) healthy = undoSelfTest();
 
 	if (!healthy)
@@ -933,7 +943,7 @@ int main(void)
 		hidScanInput();
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld(), kUp = hidKeysUp();
 
-		if (kDown & KEY_START) { if (projDirty) projDoSave(); break; }
+		if ((kDown & KEY_START) && !nodeMode) { if (projDirty) projDoSave(); break; }
 
 		if (kDown || (kHeld & KEY_TOUCH)) idleFrames = 0; else idleFrames++;
 		if (healthy && projDirty && pen == 0 && idleFrames > 120) {
@@ -987,6 +997,35 @@ int main(void)
 				if (curY < 0) curY = 0;
 				if (curX > CANVAS_W - 1) curX = CANVAS_W - 1;
 				if (curY > CANVAS_H - 1) curY = CANVAS_H - 1;
+
+				// editar a forma: Y canto/suave, X apaga, Select insere, Start abre/fecha
+				if (!grabbed && (kDown & (KEY_Y | KEY_X | KEY_SELECT | KEY_START))) {
+					if (nodeIdx < 0) nodeIdx = 0;
+					float t = 0.5f;
+					int   s = pathNearest(p, curX, curY, &t);
+					// parado sobre um no (o normal depois de L/R): insere no meio do segmento seguinte
+					float ndx = curX - (float)p->n[nodeIdx].x / SUB, ndy = curY - (float)p->n[nodeIdx].y / SUB;
+					if (ndx * ndx + ndy * ndy < 9.0f) {
+						s = nodeIdx < pathSegs(p) ? nodeIdx : pathSegs(p) - 1;
+						t = 0.5f;
+					}
+					bool can = (kDown & KEY_Y) ||
+					           ((kDown & KEY_X) && p->count > 2) ||
+					           ((kDown & KEY_SELECT) && s >= 0 && p->count < NODE_MAX) ||
+					           ((kDown & KEY_START) && p->count > 2);
+					if (can) {
+						undoPushNodes(selPath);
+						if (kDown & KEY_Y)      pathToggleSmooth(p, nodeIdx);
+						else if (kDown & KEY_X) {
+							pathDelete(p, nodeIdx);
+							if (nodeIdx >= p->count) nodeIdx = p->count - 1;
+							nodeCursorTo(p, nodeIdx);
+						} else if (kDown & KEY_SELECT) {
+							if (pathSplit(p, s, t)) { nodeIdx = s + 1; nodeCursorTo(p, nodeIdx); }
+						} else p->closed = !p->closed;
+						editDirty = true;
+					}
+				}
 
 				hover = nodePick(p, curX, curY, nodeIdx, &hoverIdx);
 

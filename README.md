@@ -74,6 +74,10 @@ esquerda.
 | **L / R** | **nó anterior / próximo ao longo do caminho** |
 | A | pega / solta o nó ou a alça sob o cursor |
 | D-pad | empurra 1 px o que está pego |
+| Y | canto ⇄ suave no nó atual |
+| X | apaga o nó atual |
+| Select | insere um nó (sobre um nó: no meio do segmento seguinte) |
+| Start | abre / fecha o caminho |
 | Circle Pad | cursor fino |
 | B | cancela o arraste; sem arraste, volta à seleção |
 

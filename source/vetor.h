@@ -241,17 +241,20 @@ static void pathBBox(const Path *p, float *x0, float *y0, float *x1, float *y1)
 	*x0 = ax; *y0 = ay; *x1 = bx; *y1 = by;
 }
 
+static int pathSegs(const Path *p);
+
 // Distancia ao quadrado do ponto a polyline achatada do caminho.
 static float pathDist2(const Path *p, float px, float py)
 {
 	if (p->count < 2) return 1e9f;
 	float best = 1e9f, ax = 0, ay = 0;
 	bool  first = true;
-	for (int s = 0; s + 1 < p->count; s++) {
-		int st = bezierSteps(&p->n[s], &p->n[s + 1]);
+	for (int s = 0; s < pathSegs(p); s++) {
+		const Node *a = &p->n[s], *b = &p->n[(s + 1) % p->count];
+		int st = bezierSteps(a, b);
 		for (int k = 0; k <= st; k++) {
 			float bx, by;
-			bezierPoint(&p->n[s], &p->n[s + 1], (float)k / st, &bx, &by);
+			bezierPoint(a, b, (float)k / st, &bx, &by);
 			if (!first) {
 				float d = segDist2(px, py, ax, ay, bx, by);
 				if (d < best) best = d;
@@ -319,4 +322,107 @@ static bool pickSelfTest(void)
 
 	pathFree(&p);
 	return true;
+}
+
+// -------------------------------------------------------- editar a forma
+
+static int pathSegs(const Path *p)
+{
+	return p->count < 2 ? 0 : p->count - 1 + (p->closed ? 1 : 0);
+}
+
+static s16 mid(s16 a, s16 b, float t) { return (s16)lrintf(a + (b - a) * t); }
+
+// Insere um no no segmento s em t, por de Casteljau: a forma nao muda.
+static bool pathSplit(Path *p, int s, float t)
+{
+	if (s < 0 || s >= pathSegs(p) || p->count >= NODE_MAX) return false;
+	Node *n = (Node *)malloc(sizeof(Node) * (p->count + 1));
+	if (!n) return false;
+	memcpy(n, p->n, sizeof(Node) * (s + 1));
+	memcpy(n + s + 2, p->n + s + 1, sizeof(Node) * (p->count - s - 1));
+
+	Node *a = &n[s], *m = &n[s + 1];
+	Node *b = &n[(s + 2) % (p->count + 1)];
+
+	s16 x0 = a->x, y0 = a->y, x1 = a->x + a->ox, y1 = a->y + a->oy;
+	s16 x2 = b->x + b->ix, y2 = b->y + b->iy, x3 = b->x, y3 = b->y;
+	s16 ax = mid(x0, x1, t), ay = mid(y0, y1, t), bx = mid(x1, x2, t), by = mid(y1, y2, t);
+	s16 cx = mid(x2, x3, t), cy = mid(y2, y3, t);
+	s16 dx = mid(ax, bx, t), dy = mid(ay, by, t), ex = mid(bx, cx, t), ey = mid(by, cy, t);
+
+	m->x = mid(dx, ex, t); m->y = mid(dy, ey, t);
+	m->ix = dx - m->x; m->iy = dy - m->y;
+	m->ox = ex - m->x; m->oy = ey - m->y;
+	m->smooth = 0;       // as alcas tem comprimentos diferentes: nao espelhar
+	a->ox = ax - x0; a->oy = ay - y0; a->smooth = 0;
+	b->ix = cx - x3; b->iy = cy - y3; b->smooth = 0;
+
+	free(p->n);
+	p->n = n; p->count++;
+	return true;
+}
+
+static bool pathDelete(Path *p, int i)
+{
+	if (p->count <= 2 || i < 0 || i >= p->count) return false;
+	memmove(p->n + i, p->n + i + 1, sizeof(Node) * (p->count - i - 1));
+	p->count--;
+	if (p->count < 3) p->closed = false;
+	return true;
+}
+
+// Canto <-> suave. Virar canto nao mexe na geometria.
+static void pathToggleSmooth(Path *p, int i)
+{
+	Node *n = &p->n[i];
+	if (n->smooth) { n->smooth = 0; return; }
+	if (!n->ox && !n->oy) { n->ox = -n->ix; n->oy = -n->iy; }
+	if (!n->ox && !n->oy) {                  // quina sem alcas: Catmull-Rom
+		int c = p->count;
+		int a = i > 0 ? i - 1 : (p->closed ? c - 1 : 0);
+		int b = i < c - 1 ? i + 1 : (p->closed ? 0 : c - 1);
+		n->ox = (p->n[b].x - p->n[a].x) / 6;
+		n->oy = (p->n[b].y - p->n[a].y) / 6;
+	}
+	n->ix = -n->ox; n->iy = -n->oy;
+	n->smooth = 1;
+}
+
+// Segmento e t mais proximos do ponto, por amostragem.
+static int pathNearest(const Path *p, float px, float py, float *tOut)
+{
+	int best = -1; float bd = 1e9f;
+	for (int s = 0; s < pathSegs(p); s++)
+		for (int k = 1; k < 48; k++) {       // as pontas ja sao nos
+			float x, y, t = k / 48.0f;
+			bezierPoint(&p->n[s], &p->n[(s + 1) % p->count], t, &x, &y);
+			float d = (x - px) * (x - px) + (y - py) * (y - py);
+			if (d < bd) { bd = d; best = s; *tOut = t; }
+		}
+	return best;
+}
+
+static bool editSelfTest(void)
+{
+	Path p = { (Node *)calloc(2, sizeof(Node)), 2, 6, 0, false };
+	if (!p.n) return false;
+	p.n[0].x = 10 * SUB; p.n[0].y = 100 * SUB; p.n[0].oy = -80 * SUB;
+	p.n[1].x = 200 * SUB; p.n[1].y = 100 * SUB; p.n[1].iy = -80 * SUB;
+	Node a = p.n[0], b = p.n[1];
+
+	bool ok = pathSplit(&p, 0, 0.3f) && p.count == 3;
+	// os dois pedacos tem que coincidir com o original
+	for (int k = 0; ok && k <= 20; k++) {
+		float t = k / 20.0f, x, y, qx, qy;
+		bezierPoint(&a, &b, t, &x, &y);
+		if (t <= 0.3f) bezierPoint(&p.n[0], &p.n[1], t / 0.3f, &qx, &qy);
+		else           bezierPoint(&p.n[1], &p.n[2], (t - 0.3f) / 0.7f, &qx, &qy);
+		if (fabsf(x - qx) > 0.5f || fabsf(y - qy) > 0.5f) ok = false;
+	}
+	ok = ok && pathDelete(&p, 1) && p.count == 2 && !pathDelete(&p, 0);
+	p.closed = true;
+	ok = ok && pathSegs(&p) == 2;
+	pathFree(&p);
+	return ok;
 }

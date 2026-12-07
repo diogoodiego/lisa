@@ -453,7 +453,7 @@ melhor descobrir com 12 passos feitos do que com 16.
 
 ## Ordem de construção
 
-**Feito: 1 a 8, 10, 11 e 12.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
+**Feito: 1 a 8 e 10 a 13.** O 9 (calibrar o toque) espera o console real. O app vive na raiz (`Makefile` + `source/`); `spike-*/` são
 descartáveis.
 
 1. hello world citro2d no Azahar (valida devkitPro + fluxo)
@@ -874,24 +874,12 @@ wi-fi. O que se mede lá e não se mede aqui:
 Se o modo nós reprovar no console, os passos 13 a 15 mudam de forma — ou de
 existência. Construí-los antes é apostar.
 
-### Passo 13 — editar a forma dos nós
+### Passo 13 — editar a forma dos nós (feito)
 
-- **Canto ⇄ suave** (`Y`): é um `bool`. Suave espelha as alças; canto deixa as
-  duas livres. "Quebrar alça" é marcar como canto **sem** mexer na geometria.
-- **Adicionar nó**: projeta o cursor no segmento mais próximo e **divide a
-  cúbica em `t` por de Casteljau** — ~10 linhas e preserva a forma
-  exatamente, não é aproximação. É a única matemática nova do passo, e pede
-  autoteste: amostrar os dois pedaços e o original e comparar.
-- **Apagar nó** (`X`): remove e deixa as alças dos vizinhos como estão, então
-  a forma muda. O atalho já está documentado: na prática se apaga nó
-  justamente para mudar a forma.
-- **Abrir/fechar caminho**: a flag `closed` já existe no `Path` e no formato
-  de arquivo; falta o segmento extra do último nó ao primeiro, no assar e no
-  achatar.
-- **Desfazer**: já coberto. `UK_NODES` guarda cópia do array inteiro, então
-  adicionar e apagar nó entram de graça.
-
-Passo pequeno. O grosso da infraestrutura saiu no 12.
+`Y` canto⇄suave, `X` apaga, `Select` insere por de Casteljau, `Start` abre e
+fecha. Sem menu: no modo nós o `Start` não sai do app. Parado sobre um nó,
+`Select` insere no meio do segmento seguinte, senão o nó novo nascia colado.
+O desfazer guarda também aberto/fechado.
 
 ### Passo 14 — transformar e atributos
 
