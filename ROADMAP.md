@@ -153,6 +153,23 @@ primeiro o que mais muda o uso diário, e cada fase deixa o app utilizável.
 
 ## Fase 0 — Fundação
 
+**Feita em 8/12/2026.** Testada no PC (`make test`) e no emulador; falta o
+console. O texto abaixo é o plano. O que ficou diferente dele:
+
+- **0.1** — os arquivos v1 de exemplo estão em `testes/dados/`, e não no
+  `romfs`, porque a `.cia` não tem RomFS. Quem os abre é o `make test`. Só
+  abrem desenhos de 320×240.
+- **0.3** — o campo do modo de mesclagem existe, mas o caminho lento dos modos
+  não normais fica para a 1.3. A vista ampliada usa texturas além das três,
+  para as camadas vetoriais continuarem nítidas. Não há spinner ao recompor:
+  falta medir no console. As miniaturas se atualizam ao fim do traço.
+- **0.4** — os tipos novos de entrada (`UK_LAYER_*`, `UK_MASK` etc.) entram
+  junto com as funcionalidades que os usam. Um traço que não muda nada não
+  cria passo. Não há atalho de botão (ver 0.6).
+- **0.5** — a conta parte de `envGetHeapSize()`. Ainda não há interface para
+  criar camadas (fase 1), então o limite só é conferido em `docAddLayer`. A
+  lista de camadas mostra três, em volta da ativa.
+
 Nada aqui aparece para quem desenha. Tudo aqui evita reescrever as fases
 seguintes. Hoje o app assume em vários lugares que o canvas tem 320×240 e que
 existem 3 camadas. As fases 1, 7 e 9 quebram essas duas premissas, e cada
@@ -189,7 +206,7 @@ funciona para um ou dois campos. Para máscaras, modos, quadros e texto, não.
 **Pronto quando.** Um autoteste grava um projeto v2 com camadas raster e
 vetoriais, lê de volta e compara o hash das camadas (`layerHash` já existe).
 Um arquivo v1 gravado pela versão atual abre igual. Para isso, guardar um
-arquivo v1 de cada tipo em `romfs/testes/` e abri-los no autoteste.
+arquivo v1 de cada tipo em `testes/dados/` e abri-los no `make test`.
 
 ### 0.2 Dimensões e número de camadas como variáveis
 
@@ -309,11 +326,14 @@ vigor quando ele for menor que o normal.
 
 ### 0.6 Mapa dos botões livres
 
+**Decidido em 8/12/2026: nenhum por enquanto.** Os botões livres continuam sem
+função no editor, e desfazer e refazer ficam só no menu do `L`. A proposta
+abaixo fica registrada para rever depois de usar no console.
+
 No editor hoje: Y/X/B/A escolhem ferramentas, `L` abre o menu, `R` trava a
 proporção, o Circle Pad faz o zoom. **Livres: D-pad, Select, Start, ZL, ZR e
 C-stick.** O último commit tirou deles as funções de propósito, para
-simplificar. Esta é a proposta para devolver alguns, a decidir antes da
-fase 1:
+simplificar. A proposta para devolver alguns era:
 
 | Botão | Proposta | Por quê |
 |---|---|---|
@@ -404,7 +424,7 @@ precisa de camadas sem limite.
 - Contorno animado ("formigas"): na criação da seleção, extrai as bordas como
   segmentos (marching squares numa grade de 1 px) e desenha na GPU como
   linhas tracejadas que se deslocam. Recalcula só quando a seleção muda.
-- Nova ferramenta no menu ou num quinto botão. **Decidir na 0.6**: Y/X/B/A
+- Nova ferramenta no menu ou num quinto botão. **Decidir nesta fase**: Y/X/B/A
   estão tomados, e a seleção pode entrar como submodo do Mover numa camada
   raster.
 
@@ -1000,10 +1020,10 @@ hardware:
 - **Memória no Old 3DS.** Tudo passa pela tabela da 0.5, e nenhuma
   funcionalidade aloca sem consultar o orçamento.
 - **Compatibilidade de arquivos.** Cada fase adiciona blocos ao formato v2,
-  nunca muda um que já existe. Guardar em `romfs/testes/` um projeto de
-  exemplo de cada versão do app, e o autoteste abre todos.
+  nunca muda um que já existe. Guardar em `testes/dados/` um projeto de
+  exemplo de cada versão do app, e o `make test` abre todos.
 - **Escopo.** Isto é mais de um ano de noites. Cada fase precisa terminar com
   o app usável e publicável, para que parar no meio não deixe nada quebrado.
 - **Controles.** Com Y/X/B/A tomados e o D-pad livre por decisão recente,
-  cada ferramenta nova disputa espaço no menu. A 0.6 precisa ser decidida
-  antes da fase 1, e revista depois de usar no console.
+  cada ferramenta nova disputa espaço no menu. A 0.6 ficou sem atalhos, a
+  rever depois de usar no console.

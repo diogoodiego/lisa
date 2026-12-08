@@ -62,9 +62,9 @@ static void elemClose(void)
 		unitBBox(L, selPath, b);
 		curX = fminf(fmaxf((b[0] + b[2]) / 2, 0), CANVAS_W - 1);
 		curY = fminf(fmaxf((b[1] + b[3]) / 2, 0), CANVAS_H - 1);
-		if (curX < vx || curX > vx + CANVAS_W / vz || curY < vy || curY > vy + CANVAS_H / vz) {
-			vx = curX - CANVAS_W / vz / 2;
-			vy = curY - CANVAS_H / vz / 2;
+		if (curX < vx || curX > vx + SCR_W / vz || curY < vy || curY > vy + SCR_H / vz) {
+			vx = curX - SCR_W / vz / 2;
+			vy = curY - SCR_H / vz / 2;
 			viewClamp();
 		}
 	}
@@ -200,7 +200,7 @@ static void elemDraw(C2D_TextBuf buf)
 {
 	const Layer *L = &layer[active];
 	char s[32];
-	C2D_DrawRectSolid(0, 0, 0.05f, CANVAS_W, CANVAS_H, UI_BG);
+	C2D_DrawRectSolid(0, 0, 0.05f, SCR_W, SCR_H, UI_BG);
 	snprintf(s, sizeof s, "Camada %d: elementos", active + 1);
 	text(buf, s, 10, 7, 0.2f, UI_TEXT);
 	if (elN > EL_ROWS) {
@@ -249,7 +249,7 @@ static void elemDraw(C2D_TextBuf buf)
 	                           unlock ? "Liberar" : "Bloquear", "Apagar" };
 	const u8    icon[EA_N] = { IC_GROUP, IC_UNGROUP, IC_ORDER, IC_LAYERS,
 	                           unlock ? IC_UNLOCK : IC_LOCK, IC_TRASH };
-	C2D_DrawRectSolid(0, EL_BAR, 0.1f, CANVAS_W, CANVAS_H - EL_BAR, UI_SURF);
+	C2D_DrawRectSolid(0, EL_BAR, 0.1f, SCR_W, SCR_H - EL_BAR, UI_SURF);
 	for (int i = 0; i < EA_N; i++) {
 		C2D_Text t;
 		float w = uiTextW(buf, &t, name[i], 0.4f);

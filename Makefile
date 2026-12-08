@@ -147,7 +147,7 @@ ifneq ($(ROMFS),)
 	export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 endif
 
-.PHONY: all clean
+.PHONY: all clean test
 
 #---------------------------------------------------------------------------------
 all:
@@ -159,6 +159,18 @@ clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf
 
+
+#---------------------------------------------------------------------------------
+# testes no PC (gcc da maquina ou o da imagem devkitpro/devkitarm)
+HOSTCC   ?= gcc
+HOSTZLIB ?= -l:libz.so.1
+
+test:
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -std=gnu11 -g -Wall -Wno-unused-function -fsanitize=address,undefined \
+		-fno-sanitize-recover=undefined -Itestes/stub -Isource testes/teste.c \
+		-o $(BUILD)/teste $(HOSTZLIB) -lm
+	$(BUILD)/teste
 
 #---------------------------------------------------------------------------------
 else

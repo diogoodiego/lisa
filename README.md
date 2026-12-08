@@ -11,11 +11,12 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 
 ## O que já funciona
 
-- Canvas 320×240 1:1 na tela de baixo, três camadas compostas pela GPU
+- Canvas 320×240 1:1 na tela de baixo, três camadas
 - Pincel redondo com máscara pré-calculada e interpolação de traço
 - Borracha por alpha, paleta HSV com opacidade, 16 swatches e conta-gotas
-- Desfazer/refazer em 16 passos (pixels, caminhos, nós e a lista inteira), com
-  spinner quando reassar os caminhos demora
+- Desfazer/refazer de pixels, caminhos, nós e da lista inteira. O histórico
+  guarda até 256 passos, limitado por memória (8 MB no Old 3DS, 24 MB no New),
+  com spinner quando reassar os caminhos demora
 - Suavização de traço em quatro níveis e anel mostrando a espessura sob a caneta
 - Lista de elementos com agrupamento, ordem e exclusão
 - Camadas que podem ser ocultadas, reordenadas e limpas
@@ -70,6 +71,17 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 ```sh
 /c/devkitPro/msys2/usr/bin/bash.exe -lc 'cd /c/dev/3dsilu && make'
 ```
+
+## Testar
+
+Os módulos sem tela (documento, formato de arquivo, desfazer, composição e
+limites de memória) têm testes que rodam no PC, com AddressSanitizer:
+
+```powershell
+docker run --rm -v "${PWD}:/3dsilu" -w /3dsilu devkitpro/devkitarm make test
+```
+
+O app também roda autotestes ao iniciar.
 
 ## Rodar
 
@@ -261,6 +273,8 @@ vazia.
 ## Arquivos
 
 - `source/` — o app
+- `testes/` — testes do PC e desenhos de exemplo no formato antigo
+- `ROADMAP.md` — funcionalidades a caminho, por fase
 - `MVP.md` — escopo, arquitetura, decisões com o porquê, e o roadmap
 - `spike-upload/` — programa mínimo que validou o caminho CPU → textura
 
@@ -268,7 +282,9 @@ vazia.
 
 No cartão SD, em `sdmc:/3dsilu/`:
 
-- `<nome>.ilu` — um desenho: as camadas, com os caminhos vetoriais
+- `<nome>.ilu` — um desenho: as camadas, com os caminhos vetoriais. O formato
+  atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
+  salvar, e aí versões antigas do app não os abrem mais
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
 - `referencia.png` — se existir, aparece na tela de cima

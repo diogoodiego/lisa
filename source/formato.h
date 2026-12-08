@@ -1,0 +1,259 @@
+// O conteudo do arquivo de projeto.
+//
+// v2: uma sequencia de blocos [tag de 4 letras][u32 tamanho][dados]. Quem le
+// pula o bloco que nao conhece, entao mascaras, animacao e texto entram sem
+// quebrar o que ja foi gravado.
+//
+//   "DOC " u16 largura, u16 altura, u8 camadas, u8 ativa      (o primeiro)
+//   "LAYR" u8 tipo, u8 flags (1 bloqueada, 2 oculta), u8 opacidade, u8 modo,
+//          u8 tamanho do nome, nome                          (um por camada)
+//   "PIXL" pixels da camada raster do ultimo LAYR
+//   "PATH" u16 caminhos; cada um: u16 nos, u8 largura, u32 cor, u8 flags,
+//          u8 espessura variavel, os nos e, se variavel, u16 por no
+//
+// v1 (so leitura): as camadas em sequencia, sem blocos, e no fim o que versoes
+// antigas ignoravam (bloqueio, ocultas, espessura por no).
+
+#pragma once
+#include "doc.h"
+
+#define NODE_BYTES 13
+
+static void putNodes(u8 **p, const Path *pa)
+{
+	for (int j = 0; j < pa->count; j++) {
+		const Node *nd = &pa->n[j];
+		p_u16(*p, (u16)nd->x);          p_u16(*p + 2,  (u16)nd->y);
+		p_u16(*p + 4, (u16)nd->ix);     p_u16(*p + 6,  (u16)nd->iy);
+		p_u16(*p + 8, (u16)nd->ox);     p_u16(*p + 10, (u16)nd->oy);
+		(*p)[12] = nd->smooth;
+		*p += NODE_BYTES;
+	}
+}
+
+// Um caminho: os 8 bytes do cabecalho em `head` (nos, largura, cor, flags) e
+// os nos em *p, iguais nas duas versoes.
+static bool getPath(const u8 *head, const u8 **p, const u8 *end, Path *out)
+{
+	u16 nc = g_u16(head);
+	u8  wd = head[2];
+	if (nc < 2 || nc > NODE_MAX || (size_t)(end - *p) < (size_t)nc * NODE_BYTES) return false;
+	Node *nd = (Node *)malloc(sizeof(Node) * nc);
+	if (!nd) return false;
+	for (int j = 0; j < nc; j++) {
+		const u8 *s = *p;
+		nd[j].x  = (s16)g_u16(s);      nd[j].y  = (s16)g_u16(s + 2);
+		nd[j].ix = (s16)g_u16(s + 4);  nd[j].iy = (s16)g_u16(s + 6);
+		nd[j].ox = (s16)g_u16(s + 8);  nd[j].oy = (s16)g_u16(s + 10);
+		nd[j].smooth = s[12];
+		nd[j].w = 0;
+		*p += NODE_BYTES;
+	}
+	out->n = nd; out->count = nc;
+	out->width = wd ? wd : 1;
+	out->rgba = g_u32(head + 3);
+	pathSetFlags(out, head[7]);
+	return true;
+}
+
+static bool getWidths(const u8 **p, const u8 *end, Path *pa)
+{
+	if (end - *p < pa->count * 2) return false;
+	for (int j = 0; j < pa->count; j++, *p += 2) pa->n[j].w = g_u16(*p);
+	return true;
+}
+
+static void putTag(u8 **p, const char *tag, size_t len)
+{
+	memcpy(*p, tag, 4);
+	p_u32(*p + 4, (u32)len);
+	*p += 8;
+}
+
+static size_t pathsBytes(const Layer *L)
+{
+	size_t len = 2;
+	for (int k = 0; k < L->paths; k++) {
+		const Path *pa = &L->path[k];
+		len += 9 + (size_t)pa->count * NODE_BYTES + (pathVariable(pa) ? (size_t)pa->count * 2 : 0);
+	}
+	return len;
+}
+
+// O documento aberto em v2 (malloc), com `act` como camada ativa.
+static u8 *docSerialize(int act, size_t *lenOut)
+{
+	size_t pix = (size_t)CANVAS_W * CANVAS_H * 4;
+	size_t len = 8 + 6;
+	for (int i = 0; i < doc.n; i++) {
+		len += 8 + 5 + strlen(layer[i].name);
+		len += 8 + (layer[i].kind == LK_VECTOR ? pathsBytes(&layer[i]) : pix);
+	}
+
+	u8 *raw = (u8 *)malloc(len);
+	if (!raw) return NULL;
+	u8 *p = raw;
+
+	putTag(&p, "DOC ", 6);
+	p_u16(p, CANVAS_W); p_u16(p + 2, CANVAS_H);
+	p[4] = doc.n; p[5] = act;
+	p += 6;
+
+	for (int i = 0; i < doc.n; i++) {
+		const Layer *L = &layer[i];
+		size_t nl = strlen(L->name);
+		putTag(&p, "LAYR", 5 + nl);
+		*p++ = L->kind;
+		*p++ = (L->locked ? 1 : 0) | (L->hidden ? 2 : 0);
+		*p++ = L->opacity;
+		*p++ = L->blend;
+		*p++ = nl;
+		memcpy(p, L->name, nl);
+		p += nl;
+
+		if (L->kind != LK_VECTOR) {
+			putTag(&p, "PIXL", pix);
+			memcpy(p, L->px, pix);
+			p += pix;
+			continue;
+		}
+		putTag(&p, "PATH", pathsBytes(L));
+		p_u16(p, L->paths); p += 2;
+		for (int k = 0; k < L->paths; k++) {
+			const Path *pa = &L->path[k];
+			bool var = pathVariable(pa);
+			p_u16(p, pa->count);
+			p[2] = pa->width;
+			p_u32(p + 3, pa->rgba);
+			p[7] = pathFlags(pa);
+			p[8] = var;
+			p += 9;
+			putNodes(&p, pa);
+			for (int j = 0; var && j < pa->count; j++, p += 2) p_u16(p, pa->n[j].w);
+		}
+	}
+	*lenOut = len;
+	return raw;
+}
+
+// Um bloco PATH numa camada vetorial recem-alocada.
+static bool getPathBlock(const u8 *p, const u8 *end, Layer *L)
+{
+	if (end - p < 2) return false;
+	u16 np = g_u16(p); p += 2;
+	if (np > PATHS_MAX) return false;
+	for (int k = 0; k < np; k++) {
+		if (end - p < 9) return false;
+		const u8 *head = p;
+		bool var = p[8];
+		p += 9;
+		if (!getPath(head, &p, end, &L->path[k])) return false;
+		L->paths = L->pathsHi = k + 1;
+		if (var && !getWidths(&p, end, &L->path[k])) return false;
+	}
+	return true;
+}
+
+static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int *act)
+{
+	size_t pix = (size_t)h->w * h->h * 4;
+	int  n = 0;
+	bool first = true, filled = true;     // a camada aberta ja tem conteudo?
+
+	while (p < end) {
+		if (end - p < 8) return false;
+		const u8 *tag = p;
+		u32 len = g_u32(p + 4);
+		p += 8;
+		if (len > (size_t)(end - p)) return false;
+		const u8 *d = p;
+		p += len;
+
+		if (first) {
+			if (memcmp(tag, "DOC ", 4) || len < 6 || g_u16(d) != h->w ||
+			    g_u16(d + 2) != h->h || d[4] != h->n || d[5] >= h->n) return false;
+			*act = d[5];
+			first = false;
+		} else if (!memcmp(tag, "LAYR", 4)) {
+			if (!filled || n >= h->n || len < 5 || d[4] > LAYER_NAME || len < 5u + d[4]) return false;
+			if (d[0] != LK_RASTER && d[0] != LK_VECTOR) return false;
+			if (!layerAlloc(&nl[n], h->w, h->h, d[0])) return false;
+			nl[n].locked  = d[1] & 1;
+			nl[n].hidden  = d[1] & 2;
+			nl[n].opacity = d[2];
+			nl[n].blend   = d[3];
+			memcpy(nl[n].name, d + 5, d[4]);
+			filled = false;
+			n++;
+		} else if (!memcmp(tag, "PIXL", 4)) {
+			if (filled || nl[n - 1].kind != LK_RASTER || len != pix) return false;
+			memcpy(nl[n - 1].px, d, pix);
+			filled = true;
+		} else if (!memcmp(tag, "PATH", 4)) {
+			if (filled || nl[n - 1].kind != LK_VECTOR || !getPathBlock(d, d + len, &nl[n - 1])) return false;
+			filled = true;
+		}
+		// tag desconhecida: ja pulada
+	}
+	return !first && filled && n == h->n;
+}
+
+static bool parseV1(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl)
+{
+	size_t pix = (size_t)h->w * h->h * 4;
+	if (h->n > 8) return false;           // os flags eram um byte
+
+	for (int i = 0; i < h->n; i++) {
+		if (p >= end) return false;
+		u8 kind = *p++;
+		if (!layerAlloc(&nl[i], h->w, h->h, kind == LK_VECTOR ? LK_VECTOR : LK_RASTER)) return false;
+		if (kind == LK_VECTOR) {
+			if (end - p < 2) return false;
+			u16 np = g_u16(p); p += 2;
+			if (np > PATHS_MAX) return false;
+			for (int k = 0; k < np; k++) {
+				if (end - p < 8) return false;
+				const u8 *head = p;
+				p += 8;
+				if (!getPath(head, &p, end, &nl[i].path[k])) return false;
+				nl[i].paths = nl[i].pathsHi = k + 1;
+			}
+		} else {
+			if ((size_t)(end - p) < pix) return false;
+			memcpy(nl[i].px, p, pix);
+			p += pix;
+		}
+	}
+
+	// o que vem depois e opcional: arquivo antigo acaba antes
+	u8 locks  = p < end ? *p++ : 0;
+	u8 hidden = p < end ? *p++ : 0;
+	for (int i = 0; i < h->n; i++) {
+		nl[i].locked = locks & (1 << i);
+		nl[i].hidden = hidden & (1 << i);
+		for (int k = 0; k < nl[i].paths && p < end; k++) {
+			if (!*p++) continue;
+			if (!getWidths(&p, end, &nl[i].path[k])) { p = end; break; }
+		}
+	}
+	return true;
+}
+
+// Le o payload de um projeto e passa a edita-lo. Nada do que esta aberto muda
+// antes de o arquivo inteiro passar: arquivo ruim nao destroi o desenho.
+static bool docParse(const u8 *raw, size_t len, const ProjHdr *h)
+{
+	Layer nl[LAYER_MAX];
+	memset(nl, 0, sizeof nl);
+	int  act = h->active;
+	bool ok = h->ver == 1 ? parseV1(raw, raw + len, h, nl)
+	                      : parseV2(raw, raw + len, h, nl, &act);
+	ok = ok && docInstall(nl, h->w, h->h, h->n, act);
+	if (!ok) {
+		for (int i = 0; i < LAYER_MAX; i++) layerFree(&nl[i]);
+		return false;
+	}
+	for (int i = 0; i < doc.n; i++)
+		if (layer[i].kind == LK_VECTOR) bakeLayer(i);
+	return true;
+}

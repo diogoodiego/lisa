@@ -176,14 +176,16 @@ static void menuToolTab(int x, int row)
 
 static void menuLayerTab(int x, int y)
 {
-	if (y < MN_BODY_Y + NLAYERS * MN_ROW) {
-		int li = NLAYERS - 1 - (y - MN_BODY_Y) / MN_ROW;     // a de cima primeiro
+	int first, shown = layerWindow(&first);
+	if (y < MN_BODY_Y + shown * MN_ROW) {
+		int li = first + shown - 1 - (y - MN_BODY_Y) / MN_ROW;   // a de cima primeiro
 		selDrop();
 		if (x >= 276) {
 			layer[li].locked = !layer[li].locked;
 			projDirty = true;
 		} else if (x >= 246) {
 			layer[li].hidden = !layer[li].hidden;
+			vistaInvalidate();
 			projDirty = tlPending = true;
 		} else {
 			setActive(li);
@@ -320,12 +322,15 @@ static void menuDrawTool(C2D_TextBuf buf)
 
 static void menuDrawLayers(C2D_TextBuf buf)
 {
-	for (int r = 0; r < NLAYERS; r++) {
-		int   li = NLAYERS - 1 - r;
+	int first, shown = layerWindow(&first);
+	for (int r = 0; r < shown; r++) {
+		int   li = first + shown - 1 - r;
 		float y = MN_BODY_Y + r * MN_ROW;
 		bool  on = li == active;
-		char  s[32];
-		snprintf(s, sizeof s, "Camada %d  -  %s", li + 1, layer[li].kind == LK_VECTOR ? "vetor" : "raster");
+		const char *kind = layer[li].kind == LK_VECTOR ? "vetor" : "raster";
+		char  s[48];
+		if (layer[li].name[0]) snprintf(s, sizeof s, "%s  -  %s", layer[li].name, kind);
+		else                   snprintf(s, sizeof s, "Camada %d  -  %s", li + 1, kind);
 		uiRound(14, y, 228, MN_ROW - 3, 6, on ? UI_TEXT : UI_SURF2, 0.96f);
 		menuLabel(buf, s, 26, y + 6, on ? UI_BG : layer[li].hidden ? UI_MUTED : UI_TEXT);
 		menuButton(buf, 246, y, 28, MN_ROW - 3, layer[li].hidden ? IC_EYE_OFF : IC_EYE, NULL,
@@ -334,7 +339,7 @@ static void menuDrawLayers(C2D_TextBuf buf)
 		           layer[li].locked, false);
 	}
 	bool shut = layerShut(active);
-	menuButton(buf, 14, 180, 57, 52, IC_UP, "Subir", false, active == NLAYERS - 1);
+	menuButton(buf, 14, 180, 57, 52, IC_UP, "Subir", false, active == doc.n - 1);
 	menuButton(buf, 73, 180, 57, 52, IC_DOWN, "Descer", false, active == 0);
 	menuButton(buf, 132, 180, 57, 52, IC_TRASH, "Limpar", false, shut);
 	menuButton(buf, 191, 180, 57, 52, layer[active].kind == LK_VECTOR ? IC_NODES : IC_PENCIL,
@@ -345,7 +350,7 @@ static void menuDrawLayers(C2D_TextBuf buf)
 static void menuDraw(C2D_TextBuf buf)
 {
 	static const char *tab[MT_N] = { "Ferramenta", "Camadas", "Arquivo" };
-	C2D_DrawRectSolid(0, 0, 0.945f, CANVAS_W, CANVAS_H, UI_SCRIM);
+	C2D_DrawRectSolid(0, 0, 0.945f, SCR_W, SCR_H, UI_SCRIM);
 	uiRound(MN_X, MN_Y, MN_W, MN_H, 12, UI_SURF, 0.955f);
 	menuButton(buf, 14, MN_UNDO_Y, 144, 28, IC_UNDO, "Desfazer", false, undoPos == 0);
 	menuButton(buf, 162, MN_UNDO_Y, 144, 28, IC_REDO, "Refazer", false, undoPos >= undoCount);
@@ -431,7 +436,7 @@ static void nodeBarPress(int b)
 static void barPress(int x)
 {
 	Layer *L = &layer[active];
-	int b = x / (CANVAS_W / (nodeMode ? NB_N : SB_N));
+	int b = x / (SCR_W / (nodeMode ? NB_N : SB_N));
 	if (!barEnabled(b)) return;
 	if (nodeMode) { nodeBarPress(b); return; }
 
@@ -470,8 +475,8 @@ static void barDraw(C2D_TextBuf buf)
 	static const u8 nodeIcon[NB_N] = { IC_CURVE, IC_PLUS, IC_TRASH, IC_LOOP, IC_BACK };
 
 	int n = nodeMode ? NB_N : SB_N;
-	float w = (float)CANVAS_W / n;
-	C2D_DrawRectSolid(0, SB_Y, 0.96f, CANVAS_W, CANVAS_H - SB_Y, UI_SURF);
+	float w = (float)SCR_W / n;
+	C2D_DrawRectSolid(0, SB_Y, 0.96f, SCR_W, SCR_H - SB_Y, UI_SURF);
 	for (int i = 0; i < n; i++) {
 		u32 fg = barEnabled(i) ? UI_TEXT : UI_TRACK;
 		const char *name = nodeMode ? node[i] : sel[i];

@@ -9,7 +9,7 @@
 #define NAME_LEN  24
 #define ROWS      5
 #define TL_MAX    3000
-#define TL_RAW    (CANVAS_W * CANVAS_H * 2)
+#define TL_RAW    ((size_t)CANVAS_W * CANVAS_H * 2)   // um quadro, RGB565
 
 static char files[FILES_MAX][NAME_LEN + 1];
 static int  nFiles, fileSel, fileTop;
@@ -51,15 +51,8 @@ static void filesScan(void)
 // Zera o editor: camadas, historico, modos e vista.
 static void docReset(void)
 {
-	for (int i = 0; i < undoCount; i++) undoRelease(i);
-	undoCount = undoPos = 0;
-	for (int i = 0; i < NLAYERS; i++) {
-		pathsClear(i);
-		layer[i].locked = layer[i].hidden = false;
-		layer[i].kind = (i == NLAYERS - 1) ? LK_VECTOR : LK_RASTER;
-		for (int y = 0; y < CANVAS_H; y++) memset(layer[i].px + y * TEX_W, 0, CANVAS_W * 4);
-	}
-	setActive(0);
+	docFresh(DOC_W, DOC_H, DOC_LAYERS);       // se faltar memoria, fica o atual
+	undoClear();
 	selMode = nodeMode = drag = rot = picker = eraser = dropper = stroking = shapeWin = false;
 	fromShape = false;
 	moveFrom = -1;
@@ -77,27 +70,32 @@ static bool docLoad(const char *name)
 {
 	char path[96];
 	size_t len;
-	int a = 0;
+	ProjHdr h;
 	docReset();
 	filePath(path, sizeof path, name, "ilu");
-	u8 *raw = projRead(path, &len, CANVAS_W, CANVAS_H, NLAYERS, &a);
-	bool ok = raw && layersDeserialize(raw, len);
+	u8 *raw = projRead(path, &len, &h);
+	// outros tamanhos de canvas so na fase 9
+	bool ok = raw && h.w == DOC_W && h.h == DOC_H && docParse(raw, len, &h);
 	free(raw);
-	if (ok) { setActive(a); snprintf(curName, sizeof curName, "%s", name); }
+	if (ok) {
+		snprintf(curName, sizeof curName, "%s", name);
+		projDirty = false;
+	}
 	return ok;
 }
 
 static bool projDoSave(void)
 {
 	if (!curName[0]) return false;
+	undoFlush();
+	// no modo mover a camada ativa pode ser emprestada: grava a de quem desenha
+	int act = moveFrom >= 0 ? moveFrom : active;
 	size_t len;
-	u8 *raw = layersSerialize(&len);
+	u8 *raw = docSerialize(act, &len);
 	if (!raw) return false;
 	char path[96];
 	filePath(path, sizeof path, curName, "ilu");
-	// no modo mover a camada ativa pode ser emprestada: grava a de quem desenha
-	bool ok = projWrite(path, raw, len, CANVAS_W, CANVAS_H, NLAYERS,
-	                    moveFrom >= 0 ? moveFrom : active);
+	bool ok = projWrite(path, raw, len, CANVAS_W, CANVAS_H, doc.n, act);
 	free(raw);
 	if (ok) projDirty = false;
 	return ok;
@@ -134,13 +132,14 @@ static bool freeProjName(char *out, size_t n)
 	return false;
 }
 
-// `kind` vale para as tres camadas; o menu ainda troca a de uma camada vazia.
+// `kind` vale para todas as camadas; o menu ainda troca a de uma camada vazia.
 static bool docNew(u8 kind)
 {
 	char name[NAME_LEN + 1], tl[96];
 	if (nFiles >= FILES_MAX || !freeProjName(name, sizeof name)) return false;
 	docReset();
-	for (int i = 0; i < NLAYERS; i++) layer[i].kind = kind;
+	for (int i = 0; i < doc.n; i++)
+		if (!layerSetKind(&layer[i], kind)) return false;
 	snprintf(curName, sizeof curName, "%s", name);
 	filePath(tl, sizeof tl, name, "tl");
 	remove(tl);                       // sobra de um desenho apagado
@@ -230,15 +229,13 @@ static FILE *tlOpen(const char *name, const char *mode)
 	return fopen(p, mode);
 }
 
-static u8 tlZ[TL_RAW + 1024], tlRaw[TL_RAW];
-
 // Le o proximo quadro para tlRaw. false no fim ou se estragado.
 static bool tlRead(FILE *f)
 {
 	u8 h[4];
 	if (fread(h, 1, 4, f) != 4) return false;
 	u32 n = g_u32(h);
-	if (!n || n > sizeof tlZ || fread(tlZ, 1, n, f) != n) return false;
+	if (!n || n > tlZCap || fread(tlZ, 1, n, f) != n) return false;
 	uLongf got = TL_RAW;
 	return uncompress(tlRaw, &got, tlZ, n) == Z_OK && got == TL_RAW;
 }
@@ -265,7 +262,7 @@ static void tlCapture(void)
 		tlRaw[i * 2] = c; tlRaw[i * 2 + 1] = c >> 8;
 	}
 	free(flat);
-	uLongf n = sizeof tlZ;
+	uLongf n = tlZCap;
 	if (compress2(tlZ, &n, tlRaw, TL_RAW, 1) != Z_OK) return;
 	FILE *f = tlOpen(curName, "ab");
 	if (!f) return;
@@ -275,9 +272,9 @@ static void tlCapture(void)
 	fclose(f);
 }
 
-static u32      *playPx;
 static C3D_Tex   playTex;
 static C2D_Image playImg;
+static u32      *playPx;           // o quadro decodificado
 static FILE     *playFile;
 static bool      playPaused;
 static int       playTick;
@@ -285,16 +282,12 @@ static int       playTick;
 static bool playStep(void)
 {
 	if (!playFile || !tlRead(playFile)) return false;
-	for (int y = 0; y < CANVAS_H; y++)
-		for (int x = 0; x < CANVAS_W; x++) {
-			int i = (y * CANVAS_W + x) * 2;
-			u16 c = tlRaw[i] | (tlRaw[i + 1] << 8);
-			u32 r = c >> 11, g = (c >> 5) & 63, b = c & 31;
-			playPx[y * TEX_W + x] = RGBA8((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255);
-		}
-	GSPGPU_FlushDataCache(playPx, TEX_W * TEX_H * 4);
-	C3D_SyncDisplayTransfer(playPx, GX_BUFFER_DIM(TEX_W, TEX_H),
-	                        (u32 *)playTex.data, GX_BUFFER_DIM(TEX_W, TEX_H), TRANSFER_FLAGS);
+	for (int i = 0; i < CANVAS_W * CANVAS_H; i++) {
+		u16 c = tlRaw[i * 2] | (tlRaw[i * 2 + 1] << 8);
+		u32 r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+		playPx[i] = RGBA8((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255);
+	}
+	vistaUpload(&playTex, playPx);
 	return true;
 }
 
@@ -307,10 +300,14 @@ static void playStop(void)
 static bool playStart(void)
 {
 	if (!nFiles) return false;
+	if (!vistaSetup(CANVAS_W, CANVAS_H)) return false;
 	if (!playPx) {
-		playPx = (u32 *)linearAlloc(TEX_W * TEX_H * 4);
-		if (!playPx || !C3D_TexInit(&playTex, TEX_W, TEX_H, GPU_RGBA8)) return false;
-		memset(playPx, 0, TEX_W * TEX_H * 4);
+		playPx = (u32 *)malloc((size_t)CANVAS_W * CANVAS_H * 4);
+		if (!playPx || !C3D_TexInit(&playTex, texW, texH, GPU_RGBA8)) {
+			free(playPx);
+			playPx = NULL;
+			return false;
+		}
 		playImg.tex = &playTex;
 		playImg.subtex = &sub;
 	}
@@ -404,19 +401,29 @@ static void text(C2D_TextBuf buf, const char *s, float x, float y, float z, u32 
 
 static void homeDrawTop(C2D_TextBuf buf)
 {
-	C2D_DrawRectSolid(56, 0, 0.1f, 288, 216, UI_WHITE);
+	// previa de ate 288x216, no meio
+	const float k = fminf(288.0f / CANVAS_W, 216.0f / CANVAS_H);
+	const float x = (400 - CANVAS_W * k) / 2;
+	C2D_DrawRectSolid(x, 0, 0.1f, CANVAS_W * k, CANVAS_H * k, UI_WHITE);
 	if (playFile) {
-		C2D_DrawImageAt(playImg, 56, 0, 0.2f, NULL, 0.9f, 0.9f);
+		C2D_DrawImageAt(playImg, x, 0, 0.2f, NULL, k, k);
 		const Hint h[] = { { "A", playPaused ? IC_PLAY : IC_PAUSE }, { "B", IC_BACK } };
 		uiLegend(buf, h, 2, 216, 24);
 		return;
 	}
-	if (previewOk) {
-		for (int i = 0; i < NLAYERS; i++)
-			if (!layer[i].hidden)
-				C2D_DrawImageAt(layer[i].img, 56, 0, 0.2f + i * 0.05f, NULL, 0.9f, 0.9f);
-	} else
+	if (previewOk)
+		vistaDraw(x, 0, 0.2f, k);
+	else
 		text(buf, nFiles ? "Arquivo ilegivel" : "Nenhum desenho ainda", 130, 98, 0.3f, UI_INK);
+	if (limits.reduced) {
+		char s[64];
+		snprintf(s, sizeof s, "Pouca mem\xC3\xB3ria: %d camadas, %d MB de desfazer",
+		         limits.layers, (int)(limits.undoBytes >> 20));
+		uiRound(56, 4, 288, 20, 6, UI_SURF, 0.4f);
+		C2D_Text t;
+		float w = uiTextW(buf, &t, s, 0.42f);
+		uiText(&t, 200 - w / 2, 7, 0.5f, 0.42f, UI_TEXT);
+	}
 	static const Hint d[] = { { "A", IC_OPEN }, { "Start", IC_POWER } };
 	uiLegend(buf, d, 2, 216, 24);
 }
