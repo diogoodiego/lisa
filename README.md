@@ -283,7 +283,7 @@ primeira da lista, e a barra de rolagem aparece a partir da quinta.
 | Nome da camada já escolhida | abre as opções |
 | Miniatura da máscara | passa a pintar na máscara |
 | Olho, cadeado | oculta, bloqueia |
-| **Subir**, **Descer** | muda a ordem |
+| Arrastar a linha, **Subir**, **Descer** | muda a ordem |
 | Barra | opacidade da camada escolhida |
 | **Raster**, **Vetor** | camada nova acima da escolhida |
 | **Refer.** | as imagens de referência (ver [Camada de referência](#camada-de-referência)) |
@@ -515,6 +515,7 @@ o de cima primeiro. A tela de cima contorna o que está em foco (laranja) e o qu
 marcado (verde).
 
 A caixinha marca; tocar na linha põe em foco, e tocar de novo escolhe e fecha.
+Arrastar a linha muda a ordem; na beirada, a lista rola.
 O cadeado da linha bloqueia o elemento. A barra de baixo agrupa, separa, sobe,
 desce, bloqueia e apaga os marcados (sem marcados, o em foco). As setas do alto
 rolam a lista.

@@ -467,6 +467,8 @@ static void testOps(void)
 	CHECK(!opAttr(active, &a)); step();
 	CHECK(!opAttr(active, &a) && undoCount == steps);          // nada mudou: nao vira passo
 	CHECK(!opMove(-1) && active == 2); step();
+	opMoveTo(0); CHECK(active == 0); step();       // varias casas, um passo so
+	opMoveTo(2); CHECK(active == 2); step();
 	CHECK(!opMaskNew() && layer[active].mask && maskEdit); step();
 	undoPush(); memset(layer[active].mask, 7, 40); undoFlush(); step();
 	CHECK(!opMaskInvert() && layer[active].mask[0] == 248); step();

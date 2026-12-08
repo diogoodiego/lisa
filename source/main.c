@@ -248,23 +248,32 @@ static void unitDelete(int sel)
 	pathsDelete(mark);
 }
 
-// Sobe (dir > 0) ou desce a unidade, passando por cima da vizinha inteira.
-// Devolve o novo indice de `sel`.
-static int unitMove(int sel, int dir)
+// Leva a unidade de `sel` ao lugar da unidade de `other`, passando por cima de
+// tudo o que houver no caminho. Devolve o novo indice de `sel`.
+static int unitPlace(int sel, int other)
 {
 	Layer *L = &layer[active];
 	int a, b, c, d;
 	unitRange(L, sel, &a, &b);
-	if (dir > 0 ? b >= L->paths : a <= 0) return sel;
-	unitRange(L, dir > 0 ? b : a - 1, &c, &d);
-	if (!undoPushList()) return sel;
-	int lo = dir > 0 ? a : c, mid = dir > 0 ? b : a, hi = dir > 0 ? d : b;
+	unitRange(L, other, &c, &d);
+	if (a == c || !undoPushList()) return sel;
+	bool up = c > a;
+	int lo = up ? a : c, mid = up ? b : a, hi = up ? d : b;
 	static Path tmp[PATHS_MAX];
 	memcpy(tmp, &L->path[lo], (mid - lo) * sizeof(Path));
 	memmove(&L->path[lo], &L->path[mid], (hi - mid) * sizeof(Path));
 	memcpy(&L->path[lo + hi - mid], tmp, (mid - lo) * sizeof(Path));
 	bakeLayer(active);
-	return dir > 0 ? sel + (d - c) : sel - (d - c);
+	return up ? sel + (d - b) : sel - (a - c);
+}
+
+// Sobe (dir > 0) ou desce a unidade, passando por cima da vizinha inteira.
+static int unitMove(int sel, int dir)
+{
+	int a, b;
+	unitRange(&layer[active], sel, &a, &b);
+	if (dir > 0 ? b >= layer[active].paths : a <= 0) return sel;
+	return unitPlace(sel, dir > 0 ? b : a - 1);
 }
 
 // Junta os marcados num grupo so, na altura do de cima. Devolve o indice do
@@ -1589,7 +1598,7 @@ int main(void)
 		if (kDown & KEY_TOUCH) hidTouchRead(&tp);
 
 		if (elemOpen) {
-			elemInput(kDown);
+			elemInput(kDown, kHeld);
 			pen = 3;                      // o toque na lista nao desenha
 		} else if (menuOpen) {
 			if (menuInput(kDown, kHeld)) { atHome = true; filesRefresh(curName); }

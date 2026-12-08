@@ -25,6 +25,7 @@ static bool      clSheet;       // a folha de opcoes
 static bool      clDrag;        // a barra de opacidade esta sendo arrastada
 static int       clDragged;     // a camada dela
 static LayerAttr clBefore;
+static bool      clAgain;       // tocou no nome da ja escolhida
 
 static void clLabel(int li, char *out, size_t n)
 {
@@ -45,6 +46,7 @@ static void clFollow(void)
 static void clShow(void)
 {
 	clSheet = false;
+	rowFrom = -1;
 	clScroll = 0;
 	clFollow();
 }
@@ -132,9 +134,26 @@ static void clListInput(int x, int y)
 		return;
 	}
 	int in = clipBase(li) >= 0 ? 12 : 0;
+	clAgain = false;
 	if (layer[li].mask && x >= 52 + in && x < 96 + in) clSelect(li, true);
 	else if (x < 52 + in || li != active)              clSelect(li, false);
-	else                                               clSheet = true;   // de novo: opcoes
+	else                                               clAgain = true;   // de novo: opcoes
+	rowGrab(pos, y);
+}
+
+// Soltou a linha: ou muda de lugar, ou era so um toque.
+static void clDrop(void)
+{
+	if (rowFrom < 0) return;
+	if (rowMoved && rowTo != rowFrom) {
+		clChange();
+		setActive(doc.n - 1 - rowFrom);
+		opMoveTo(doc.n - 1 - rowTo);
+		clFollow();
+	} else if (!rowMoved && clAgain) {
+		clSheet = true;
+	}
+	rowFrom = -1;
 }
 
 static void clBarInput(int b)
@@ -211,12 +230,13 @@ static void clSheetInput(int x, int y)
 
 static void layersInput(u32 kDown, u32 kHeld)
 {
-	if (!((kDown | kHeld) & KEY_TOUCH)) { clCommit(); return; }
+	if (!((kDown | kHeld) & KEY_TOUCH)) { clCommit(); clDrop(); return; }
 	touchPosition t;
 	hidTouchRead(&t);
 	int x = t.px, y = t.py;
 	if (!(kDown & KEY_TOUCH)) {
 		if (clDrag) clSlide(x);
+		else if (rowFrom >= 0) rowDrag(y, CL_TOP, CL_STEP, CL_ROWS, doc.n, &clScroll);
 		return;
 	}
 	if (y < CL_TOP) {
@@ -290,7 +310,7 @@ static void clDrawList(C2D_TextBuf buf)
 		int   li = doc.n - 1 - clScroll - r;
 		const Layer *L = &layer[li];
 		float y = CL_TOP + r * CL_STEP;
-		bool  on = li == active;
+		bool  on = li == active || (rowMoved && rowFrom == clScroll + r);
 		int   in = clipBase(li) >= 0 ? 12 : 0;
 		uiRound(2, y + 1, 288, CL_STEP - 2, 6, on ? UI_SURF2 : UI_SURF, 0.958f);
 		if (in) {                                         // a seta do recorte
@@ -317,6 +337,7 @@ static void clDrawList(C2D_TextBuf buf)
 		menuButton(buf, 222, y + 3, 32, 30, L->hidden ? IC_EYE_OFF : IC_EYE, NULL, L->hidden, false);
 		menuButton(buf, 256, y + 3, 32, 30, L->locked ? IC_LOCK : IC_UNLOCK, NULL, L->locked, false);
 	}
+	rowMark(CL_TOP, CL_STEP, CL_ROWS, clScroll, 0.98f);
 	if (doc.n > CL_ROWS) {
 		menuButton(buf, 293, CL_TOP + 1, 25, 70, IC_UP, NULL, false, !clScroll);
 		menuButton(buf, 293, CL_TOP + 73, 25, 70, IC_DOWN, NULL, false, clScroll >= doc.n - CL_ROWS);

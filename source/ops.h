@@ -75,6 +75,20 @@ static const char *opMove(int dir)
 	return NULL;
 }
 
+// Leva a ativa ate a posicao `to`, num passo so do desfazer.
+static void opMoveTo(int to)
+{
+	undoFlush();
+	bool join = false;
+	while (active != to && to >= 0 && to < doc.n) {
+		int a = to > active ? active : active - 1;
+		layerSwap(a);
+		Undo e = { .kind = UK_ORDER, .layer = a, .join = join };
+		undoAdd(e);
+		join = true;
+	}
+}
+
 // Camada de referencia vazia no fundo, onde nao cobre o que se desenha.
 static const char *opNewRef(void)
 {

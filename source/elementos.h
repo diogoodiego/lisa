@@ -9,11 +9,52 @@
 #define EL_BTN  53
 #define EL_THUMB_MAX 12  // um grupo enorme nao estoura a fila da GPU
 
+// Arrastar uma linha para outro lugar, nas listas de camadas e de elementos.
+#define DRAG_SLOP 8      // menos que isso ainda e um toque
+#define DRAG_WAIT 12     // quadros entre as rolagens na beirada
+
+static int  rowFrom = -1, rowTo, rowY0, rowY, rowWait;
+static bool rowMoved;
+
+static void rowGrab(int row, int y)
+{
+	rowFrom = rowTo = row;
+	rowY0 = rowY = y;
+	rowWait = 0;
+	rowMoved = false;
+}
+
+// A caneta andou: acha o destino e rola a lista na beirada.
+static void rowDrag(int y, int top, int step, int rows, int n, int *scroll)
+{
+	rowY = y;
+	if (abs(y - rowY0) > DRAG_SLOP) rowMoved = true;
+	if (!rowMoved) return;
+	int d = y < top + step / 2 ? -1 : y >= top + rows * step - step / 2 ? 1 : 0;
+	if (!d) rowWait = 0;
+	else if (++rowWait >= DRAG_WAIT && *scroll + d >= 0 && *scroll + d <= n - rows) {
+		*scroll += d;
+		rowWait = 0;
+	}
+	int r = y < top ? 0 : (y - top) / step;
+	rowTo = *scroll + (r < rows ? r : rows - 1);
+	if (rowTo >= n) rowTo = n - 1;
+}
+
+// Onde a linha vai cair.
+static void rowMark(int top, int step, int rows, int scroll, float z)
+{
+	if (rowFrom < 0 || !rowMoved || rowTo == rowFrom) return;
+	int r = rowTo - scroll + (rowTo > rowFrom);
+	if (r >= 0 && r <= rows) C2D_DrawRectSolid(4, top + r * step - 1, z, 284, 3, UI_ACCENT);
+}
+
 // Uma linha por unidade (caminho solto ou grupo), de cima para baixo. O
 // indice guardado e o do primeiro caminho dela.
 static u16  elUnit[PATHS_MAX];
 static int  elN, elSel, elScroll;
 static bool elMark[PATHS_MAX];       // por caminho
+static bool elAgain;                 // tocou na linha que ja tinha o foco
 
 // Refaz as linhas, poe o foco na unidade do caminho `focus` e limpa as marcas.
 static void elemRebuild(int focus)
@@ -48,6 +89,7 @@ static void elemShow(void)
 	armed = hand = rot = false;
 	retap = rz = -1;
 	elSel = elScroll = 0;
+	rowFrom = -1;
 	elemRebuild(selPath);
 }
 
@@ -146,12 +188,34 @@ static void elemScrollBy(int d)
 	if (elSel >= elScroll + EL_ROWS) elSel = elScroll + EL_ROWS - 1;
 }
 
-static void elemInput(u32 kDown)
+// Soltou a linha: ou muda de lugar, ou era so um toque.
+static void elemDrop(void)
 {
+	const Layer *L = &layer[active];
+	int from = rowFrom;
+	rowFrom = -1;
+	if (!rowMoved) {
+		if (elAgain) elemClose();                  // tocar de novo escolhe
+	} else if (rowTo != from) {
+		int focus = elUnit[from];
+		if (layerShut(active))          lockWarn(L->hidden ? "Camada oculta" : "Camada bloqueada");
+		else if (L->path[focus].locked) lockWarn("Elemento bloqueado");
+		else                            elemRebuild(unitPlace(focus, elUnit[rowTo]));
+	}
+}
+
+static void elemInput(u32 kDown, u32 kHeld)
+{
+	touchPosition t;
+	if (rowFrom >= 0) {
+		if (!(kHeld & KEY_TOUCH)) { elemDrop(); return; }
+		hidTouchRead(&t);
+		rowDrag(t.py, EL_TOP, EL_STEP, EL_ROWS, elN, &elScroll);
+		return;
+	}
 	if (elSel < elScroll) elScroll = elSel;
 	if (elSel >= elScroll + EL_ROWS) elScroll = elSel - EL_ROWS + 1;
 	if (!(kDown & KEY_TOUCH)) return;
-	touchPosition t;
 	hidTouchRead(&t);
 	if (t.py >= EL_BAR) {
 		elemAction(t.px / EL_BTN < EA_N ? t.px / EL_BTN : EA_N - 1);
@@ -171,8 +235,11 @@ static void elemInput(u32 kDown)
 			for (int i = 0; i < L->paths; i++) mark[i] = inUnit(L, i, elUnit[row]);
 			if (layerShut(active)) lockWarn("Camada fechada");
 			else                   pathsLock(mark);
-		} else if (row == elSel) elemClose();          // tocar de novo escolhe
-		else                   elSel = row;
+		} else {
+			elAgain = row == elSel;
+			elSel = row;
+			rowGrab(row, t.py);
+		}
 	}
 }
 
@@ -224,7 +291,7 @@ static void elemDraw(C2D_TextBuf buf)
 	for (int r = 0; r < EL_ROWS && elScroll + r < elN; r++) {
 		int   row = elScroll + r, a, e;
 		float y = EL_TOP + r * EL_STEP;
-		bool  on = row == elSel;
+		bool  on = row == elSel || (rowMoved && row == rowFrom);
 		unitRange(L, elUnit[row], &a, &e);
 		uiRound(4, y + 1, 312, EL_STEP - 2, 8, on ? UI_SURF2 : UI_SURF, 0.1f);
 		uiRound(12, y + 9, 16, 16, 4, elemMarked(row) ? UI_TEXT : UI_TRACK, 0.2f);
@@ -238,6 +305,7 @@ static void elemDraw(C2D_TextBuf buf)
 		uiRound(286, y + 5, 26, 24, 6, lk ? UI_TEXT : UI_TRACK, 0.2f);
 		uiIcon(lk ? IC_LOCK : IC_UNLOCK, 292, y + 10, lk ? UI_BG : UI_MUTED, 0.3f);
 	}
+	rowMark(EL_TOP, EL_STEP, EL_ROWS, elScroll, 0.5f);
 	// onde a lista esta, quando nao cabe inteira
 	if (elN > EL_ROWS) {
 		float h = (float)EL_ROWS * EL_STEP;
