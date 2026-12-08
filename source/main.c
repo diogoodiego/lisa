@@ -19,6 +19,8 @@
 #include "formato.h"
 #include "limites.h"
 #include "ops.h"
+#include "area.h"
+#include "deforma.h"
 #include "ui.h"
 #include <sys/stat.h>
 
@@ -68,6 +70,12 @@ static bool keepAlpha;                // alfa bloqueado: so a cor muda
 static bool eraser, picker;
 static RefImage ref;
 static int  idleFrames;
+
+// A selecao de pixels (selecionar.h) e a transformacao aberta (transformar.h)
+enum { XM_OFF, XM_FREE, XM_DISTORT, XM_WARP, XM_LIQUIFY };
+static bool areaMode;
+static int  xfMode;
+static void areaEnter(void), areaLeave(void), areaCancelGesture(void), xformFinish(void);
 
 static bool selMode;
 static int  selPath = -1;
@@ -179,26 +187,31 @@ static inline u32 paintPixel(u32 d, u32 a)
 	             (sb * a + ((d >> 8) & 0xFF) * keep) / out, out);
 }
 
+// A selecao que pesa a tinta; nula no que e vetor, que nao se recorta.
+static const u8 *paintSel;
+
+static const u8 *selFor(int li, bool onMask)
+{
+	return areaOn && (onMask || layer[li].kind == LK_RASTER) ? areaMask : NULL;
+}
+
 static inline void plot(int x, int y, u32 a)
 {
 	size_t i = (size_t)y * CANVAS_W + x;
+	if (stroking) {
+		if (a <= strokeCov[i]) return;
+		strokeCov[i] = a;
+	}
+	if (paintSel) {
+		a = a * paintSel[i] / 255;
+		if (!a) return;
+	}
 	if (paintMask) {                       // o pincel esconde, a borracha mostra
-		u32 under = paintMask[i];
-		if (stroking) {
-			if (a <= strokeCov[i]) return;
-			strokeCov[i] = a;
-			under = ((const u8 *)strokeBase)[i];
-		}
+		u32 under = stroking ? ((const u8 *)strokeBase)[i] : paintMask[i];
 		paintMask[i] = ((eraser ? 255 : 0) * a + under * (255 - a)) / 255;
 		return;
 	}
-	if (!stroking) {
-		canvas[i] = paintPixel(canvas[i], a);
-		return;
-	}
-	if (a <= strokeCov[i]) return;
-	strokeCov[i] = a;
-	canvas[i] = paintPixel(strokeBase[i], a);
+	canvas[i] = paintPixel(stroking ? strokeBase[i] : canvas[i], a);
 }
 
 static void strokeBegin(void)
@@ -458,7 +471,9 @@ static void bakePath(int li, const Path *p, u8 *m)
 	int   sO = opacity; bool sS = stroking;
 	float sRes = residual;
 	u8   *sM = paintMask; bool sK = keepAlpha;
+	const u8 *sSel = paintSel;
 	paintMask = m;
+	paintSel  = selFor(li, m != NULL);
 	keepAlpha = !m && layer[li].kind == LK_RASTER && layer[li].alphaLock;
 
 	brushR = p->width / 2;
@@ -472,7 +487,9 @@ static void bakePath(int li, const Path *p, u8 *m)
 	residual = 0.0f;
 
 	stroking = false;
-	if (opacity < 255) strokeBegin();   // contorno e preenchimento contam uma vez
+	// contorno e preenchimento contam uma vez; com selecao, a borda suave dela
+	// tambem nao pode somar
+	if (opacity < 255 || paintSel) strokeBegin();
 	if (p->closed && p->filled) {
 		memset(bakeMark, 0, (size_t)CANVAS_W * CANVAS_H * 4);
 		pathFillPixels(p, bakeMark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
@@ -504,7 +521,7 @@ static void bakePath(int li, const Path *p, u8 *m)
 
 	brushR = sR; brushRGB = sC; eraser = sE; canvas = sCv; residual = sRes;
 	opacity = sO; stroking = sS;
-	paintMask = sM; keepAlpha = sK;
+	paintMask = sM; keepAlpha = sK; paintSel = sSel;
 	buildMask(brushR);
 }
 
@@ -1440,6 +1457,8 @@ static bool menuOpen;
 #include "home.h"
 #include "elementos.h"
 #include "menu.h"
+#include "transformar.h"
+#include "selecionar.h"
 
 // Tela de cima: as quatro ferramentas e, acima delas, o botao do menu.
 static void drawBar(C2D_TextBuf buf)
@@ -1496,6 +1515,8 @@ int main(void)
 	if (healthy) healthy = docSelfTest();
 	projDirty = tlPending = false;   // os autotestes mexem no desfazer, nao no desenho
 	busyRT = bot;             // daqui em diante o trabalho demorado mostra spinner
+	meshInit();
+	vistaFloat = meshDraw;
 	smoothLoad();
 
 	if (!healthy)
@@ -1557,7 +1578,7 @@ int main(void)
 				nz = fminf(fmaxf(vz * powf(2.0f, pad.dy / 4500.0f), 1), 8);
 				if (pad.dy < 0 && nz < 1.03f) nz = 1;
 			}
-			if (nz != vz && pen != 2 && pen != 4 && !drag) {
+			if (nz != vz && pen != 2 && pen != 4 && !drag && !areaDragging && !xfGrab && !lqPen) {
 				// o ponto de ancora fica parado na tela: o ultimo toque na selecao
 				// e nos nos, quando visivel; senao o centro
 				float ax = vx + SCR_W / vz / 2, ay = vy + SCR_H / vz / 2;
@@ -1575,7 +1596,7 @@ int main(void)
 		// quem esta usando botao, caneta ou pad nao esta parado
 		if (hidKeysDown() || (hidKeysHeld() & KEY_TOUCH) || padY > 30 || padHeld) idleFrames = 0;
 		else idleFrames++;
-		if (healthy && !atHome && projDirty && pen != 2 && idleFrames > 120) {
+		if (healthy && !atHome && projDirty && pen != 2 && !xfMode && idleFrames > 120) {
 			// so avisa que esta gravando quando o ultimo salvamento demorou
 			static u64 saveCost;
 			if (saveCost > BUSY_AFTER) busyDraw();
@@ -1612,6 +1633,7 @@ int main(void)
 						if (pickSel < 0) {
 							picker = false;
 							if (curTool() == TAB_MOVE) setTool(TAB_PEN);
+							areaLeave();
 							dropper = true;
 						}
 					} else if (wants == PICK_TYPE) {
@@ -1643,6 +1665,12 @@ int main(void)
 		} else if ((kDown & KEY_TOUCH) && tp.py >= SB_Y && barShown()) {
 			barPress(tp.px);
 			swallow = true;
+		} else if (xfMode) {
+			xformInput(kDown, kHeld);
+			pen = 3;                      // nada disso pinta
+		} else if (areaMode) {
+			areaInput(kDown, kHeld);
+			pen = 3;
 		} else if (nodeMode) {
 			Layer *L = &layer[active];
 			Path  *p = (selPath >= 0 && selPath < L->paths) ? &L->path[selPath] : NULL;
@@ -1814,7 +1842,7 @@ int main(void)
 				stroking = false;
 				if (pen == 4) shapeCommit();
 				if (pen == 2 && layer[active].kind == LK_VECTOR && !maskEdit) vectorCommit();
-				paintMask = NULL; keepAlpha = false;
+				paintMask = NULL; keepAlpha = false; paintSel = NULL;
 				pen = 0;                     // no release as coordenadas mentem
 			} else if (healthy && pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
@@ -1870,8 +1898,9 @@ int main(void)
 						undoPush();          // so aqui: toque de 1 frame nao vira passo
 						paintMask = maskEdit ? layer[active].mask : NULL;
 						keepAlpha = !paintMask && layer[active].kind == LK_RASTER && layer[active].alphaLock;
+						paintSel = selFor(active, paintMask != NULL);
 						if (keepAlpha && eraser) lockWarn("Alfa bloqueado");
-						if (opacity < 255) strokeBegin();
+						if (opacity < 255 || paintSel) strokeBegin();
 						stamp((int)px, (int)py);
 						sampN = 0; sampAdd(px, py);
 					} else {
@@ -1892,7 +1921,8 @@ int main(void)
 		if (!(hidKeysHeld() & KEY_TOUCH)) undoFlush();
 		if (!menuOpen) clCommit();
 		// time-lapse: um quadro por acao, so quando ela terminou
-		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !padHeld && !(kHeld & KEY_TOUCH)) {
+		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !padHeld && !xfMode &&
+		    !(kHeld & KEY_TOUCH)) {
 			tlCapture();
 			tlPending = false;
 		}
@@ -1914,6 +1944,7 @@ int main(void)
 			// previa de ate 264x198, acima da legenda
 			const float k = fminf(264.0f / CANVAS_W, 198.0f / CANVAS_H);
 			C2D_DrawRectSolid(0, 0, 0.05f, CANVAS_W * k, CANVAS_H * k, UI_WHITE);
+			vistaScene = top; vistaSceneW = 400;
 			vistaDraw(0, 0, 0.1f, k);
 			if (vz > 1 || vx != 0 || vy != 0) {
 				float x0 = fmaxf(vx, 0) * k, x1 = fminf(vx + SCR_W / vz, CANVAS_W) * k;
@@ -2018,7 +2049,9 @@ int main(void)
 			}
 			if (lockFrames > 0) {
 				lockFrames--;
-				uiRound(56, 6, 152, 20, 6, UI_SURF, 0.56f);
+				C2D_Text lt;                     // a caixa do tamanho do aviso
+				float lw = uiTextW(textBuf, &lt, lockMsg, 0.55f);
+				uiRound(56, 6, lw + 20, 20, 6, UI_SURF, 0.56f);
 				text(textBuf, lockMsg, 66, 8, 0.59f, UI_TEXT);
 			}
 			drawBar(textBuf);
@@ -2031,7 +2064,10 @@ int main(void)
 		// ou o cursor andarem, o quadro anterior continua na tela.
 		bool moved = vx != seen[0] || vy != seen[1] || curX != seen[2] || curY != seen[3] || vz != seen[4];
 		seen[0] = vx; seen[1] = vy; seen[2] = curX; seen[3] = curY; seen[4] = vz;
-		if (atHome || vz <= 1 || moved || busyShown || ringFrames > 0 || (hidKeysHeld() | hidKeysUp())) still = 0;
+		// o contorno da selecao anda e a transformacao muda: sempre redesenha
+		antFrame++;
+		if (atHome || vz <= 1 || moved || busyShown || ringFrames > 0 || areaOn || areaMode || xfMode ||
+		    (hidKeysHeld() | hidKeysUp())) still = 0;
 		else if (still < 100) still++;
 		busyShown = false;
 		if (still < 4) {
@@ -2043,7 +2079,12 @@ int main(void)
 			elemDraw(textBuf);
 		} else {
 			C2D_DrawRectSolid(-vx * vz, -vy * vz, 0.05f, CANVAS_W * vz, CANVAS_H * vz, UI_WHITE);
+			vistaScene = bot; vistaSceneW = SCR_W;
 			vistaDrawCanvas(pen == 2);
+			if (!picker && !shapeWin) {
+				if (xfMode) xformDraw(textBuf);
+				else        areaDraw(textBuf);
+			}
 			if (pen == 4) {
 				Path p;
 				if (shapeCurrent(&p)) {
@@ -2113,9 +2154,11 @@ int main(void)
 	}
 
 	playStop();
+	if (!atHome) xformFinish();
 	if (healthy && !atHome && projDirty) projDoSave();   // saida pelo menu HOME
 
 	vistaFini();
+	meshFini();
 	C2D_Fini();
 	C3D_Fini();
 	gfxExit();

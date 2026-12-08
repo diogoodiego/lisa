@@ -13,6 +13,8 @@
 #include "formato.h"
 #include "limites.h"
 #include "ops.h"
+#include "area.h"
+#include "deforma.h"
 
 static int bakes;
 
@@ -735,6 +737,385 @@ static void testLimits(void)
 	CHECK(t.reduced && t.layers == 3 && t.undoBytes < 8u << 20);
 }
 
+// soma da mascara em "pixels inteiros"
+static double areaSum(const u8 *m)
+{
+	double t = 0;
+	for (int i = 0; i < doc.w * doc.h; i++) t += m[i];
+	return t / 255;
+}
+
+static void testShapes(void)
+{
+	CHECK(docFresh(64, 48, 1));
+	static u8 m[64 * 48];
+
+	shapeRect(m, 10, 8, 30, 20);
+	CHECK(areaSum(m) == 20 * 12 && m[8 * 64 + 10] == 255 && !m[8 * 64 + 9] && !m[20 * 64 + 10]);
+	shapeRect(m, 30, 20, 10, 8);                  // arrastado ao contrario
+	CHECK(areaSum(m) == 20 * 12);
+	shapeRect(m, -50, -50, 500, 500);
+	CHECK(areaSum(m) == 64 * 48);
+
+	shapeEllipse(m, 4, 4, 44, 44);
+	CHECK(fabs(areaSum(m) - 3.14159265 * 20 * 20) < 12);
+	CHECK(m[24 * 64 + 24] == 255 && !m[5 * 64 + 5]);
+	shapeEllipse(m, -20, -20, 100, 100);          // maior que o canvas
+	CHECK(areaSum(m) == 64 * 48);
+	shapeEllipse(m, 5, 5, 5, 30);                 // sem largura
+	CHECK(areaSum(m) == 0);
+
+	// triangulo retangulo: metade do retangulo
+	float tx[3] = { 8, 40, 8 }, ty[3] = { 8, 8, 40 };
+	shapePolygon(m, tx, ty, 3);
+	CHECK(fabs(areaSum(m) - 32 * 32 / 2) < 4);
+	// estrela de um traco so: no par/impar o miolo fica de fora
+	float sx[5], sy[5];
+	for (int i = 0; i < 5; i++) {
+		sx[i] = 32 + 20 * sinf(i * 4 * 3.14159265f / 5);
+		sy[i] = 24 - 20 * cosf(i * 4 * 3.14159265f / 5);
+	}
+	shapePolygon(m, sx, sy, 5);
+	CHECK(!m[24 * 64 + 32] && m[8 * 64 + 32]);
+	// fora do canvas dos dois lados
+	float ox[4] = { -30, 90, 90, -30 }, oy[4] = { -30, -30, 90, 90 };
+	shapePolygon(m, ox, oy, 4);
+	CHECK(areaSum(m) == 64 * 48);
+}
+
+static void testFlood(void)
+{
+	CHECK(docFresh(64, 48, 1));
+	static u8 m[64 * 48];
+	static u32 img[64 * 48], stack[64 * 48];
+	u32 red = 0xFF0000FF, near = 0xF00000FF;
+
+	// dois quadrados vermelhos separados num fundo transparente
+	memset(img, 0, sizeof img);
+	for (int y = 4; y < 14; y++)
+		for (int x = 4; x < 14; x++) { img[y * 64 + x] = red; img[y * 64 + x + 30] = near; }
+	areaFlood(m, img, 5, 5, 0, true, stack);
+	CHECK(areaSum(m) == 100);
+	areaFlood(m, img, 5, 5, 0, false, stack);
+	CHECK(areaSum(m) == 100);                      // o outro e quase, nao igual
+	areaFlood(m, img, 5, 5, 20, false, stack);
+	CHECK(areaSum(m) == 200);
+	areaFlood(m, img, 0, 0, 0, true, stack);       // o fundo, em volta dos dois
+	CHECK(areaSum(m) == 64 * 48 - 200);
+	areaFlood(m, img, 5, 5, 255, true, stack);
+	CHECK(areaSum(m) == 64 * 48);
+	areaFlood(m, img, -1, 5, 0, true, stack);
+	CHECK(areaSum(m) == 0);
+	// transparentes de cores diferentes contam como iguais
+	img[40 * 64 + 40] = 0x12345600;
+	areaFlood(m, img, 0, 0, 0, true, stack);
+	CHECK(m[40 * 64 + 40] == 255);
+
+	// labirinto em pente: muitos trechos para a pilha
+	for (int y = 0; y < 48; y++)
+		for (int x = 0; x < 64; x++)
+			img[y * 64 + x] = (x & 1) && y != ((x / 2) & 1 ? 0 : 47) ? red : 0;
+	areaFlood(m, img, 0, 0, 0, true, stack);
+	int open = 0;
+	for (int i = 0; i < 64 * 48; i++) open += !img[i];
+	CHECK(areaSum(m) == open);
+}
+
+static void testArea(void)
+{
+	CHECK(docFresh(64, 48, 2) && layerSetKind(&layer[1], LK_RASTER) && layerSetKind(&layer[0], LK_RASTER));
+	undoClear();
+	setActive(0);
+	static u8 m[64 * 48], first[64 * 48];
+	CHECK(!areaOn && areaAt(0) == 255);
+	CHECK(areaInvert() && areaFeather(4) && areaGrow(2));      // sem selecao
+
+	// cheia ou vazia nao e selecao
+	shapeRect(m, 0, 0, 64, 48);
+	CHECK(!areaCombine(m, AC_NEW) && !areaOn);
+	memset(m, 0, sizeof m);
+	CHECK(!areaCombine(m, AC_NEW) && !areaOn && !undoCount);
+
+	projDirty = tlPending = false;
+	shapeRect(m, 10, 10, 30, 30);
+	CHECK(!areaCombine(m, AC_ADD) && areaOn && areaSum(areaMask) == 400);
+	CHECK(!projDirty && !tlPending);               // selecionar nao muda o desenho
+	memcpy(first, areaMask, sizeof first);
+	shapeRect(m, 20, 20, 40, 40);
+	CHECK(!areaCombine(m, AC_ADD) && areaSum(areaMask) == 700);
+	CHECK(!areaCombine(m, AC_SUB) && areaSum(areaMask) == 300);
+	CHECK(!areaCombine(m, AC_ADD) && !areaCombine(m, AC_AND) && areaSum(areaMask) == 400);
+	u32 serial = areaSerial;
+	CHECK(!areaCombine(m, AC_AND) && areaSerial == serial);    // nada mudou: sem passo
+
+	CHECK(!areaInvert() && areaSum(areaMask) == 64 * 48 - 400);
+	CHECK(!areaInvert() && areaSum(areaMask) == 400);
+	CHECK(!areaDrop() && !areaOn);
+
+	// desfazer volta ate antes da primeira, e refazer vai ate o fim
+	while (undoPos) undoDo();
+	CHECK(!areaOn);
+	undoRedo();
+	CHECK(areaOn && !memcmp(areaMask, first, sizeof first));
+	while (undoPos < undoCount) undoRedo();
+	CHECK(!areaOn);
+
+	// expandir e contrair
+	shapeRect(m, 20, 12, 40, 32);
+	CHECK(!areaCombine(m, AC_NEW) && !areaGrow(3));
+	CHECK(areaMask[12 * 64 + 17] == 255 && !areaMask[12 * 64 + 16] && areaMask[9 * 64 + 20] == 255);
+	CHECK(!areaMask[9 * 64 + 17]);                 // o canto arredonda
+	CHECK(!areaGrow(-3) && areaSum(areaMask) == 400);
+	CHECK(!areaGrow(-20) && !areaOn);              // sumiu
+
+	// suavizar a borda
+	CHECK(!areaCombine(m, AC_NEW) && !areaFeather(6));
+	CHECK(areaMask[22 * 64 + 30] == 255 && !areaMask[22 * 64 + 8]);
+	CHECK(areaMask[22 * 64 + 20] > 60 && areaMask[22 * 64 + 20] < 200);
+	CHECK(fabs(areaSum(areaMask) - 400) < 8);
+
+	// pixels
+	areaDrop();
+	CHECK(!areaFillPixels(0x00FF00, 255));         // sem selecao: tudo
+	CHECK(layer[0].px[0] == 0x00FF00FF && layer[0].px[64 * 48 - 1] == 0x00FF00FF);
+	CHECK(!areaCombine(m, AC_NEW) && !areaClearPixels());
+	CHECK(!layer[0].px[22 * 64 + 30] && layer[0].px[0] == 0x00FF00FF);
+	CHECK(!areaFillPixels(0xFF0000, 255) && layer[0].px[22 * 64 + 30] == 0xFF0000FF);
+	CHECK(layer[0].px[0] == 0x00FF00FF);
+	undoDo();
+	CHECK(!layer[0].px[22 * 64 + 30]);
+	undoDo();
+	CHECK(layer[0].px[22 * 64 + 30] == 0x00FF00FF);
+
+	layer[0].alphaLock = true;
+	CHECK(areaClearPixels() && areaCopy(true));    // alfa bloqueado
+	layer[0].px[22 * 64 + 30] = 0x00FF0080;
+	layer[0].px[22 * 64 + 31] = 0;
+	CHECK(!areaFillPixels(0x0000FF, 255));
+	CHECK(layer[0].px[22 * 64 + 30] == 0x0000FF80 && !layer[0].px[22 * 64 + 31]);
+	layer[0].alphaLock = false;
+	layer[0].locked = true;
+	CHECK(areaFillPixels(1, 255) == OP_LOCKED && areaClearPixels() == OP_LOCKED);
+	layer[0].locked = false;
+
+	// copiar vira camada nova; recortar tira da de origem num passo so
+	u32 h = docHash();
+	int n = doc.n;
+	CHECK(!areaCopy(false) && doc.n == n + 1 && active == 1);
+	CHECK(layer[1].px[22 * 64 + 20] == layer[0].px[22 * 64 + 20] && !layer[1].px[0]);
+	CHECK(layer[0].px[22 * 64 + 22]);
+	undoDo();
+	CHECK(doc.n == n && docHash() == h);
+	setActive(0);
+	CHECK(!areaCopy(true) && doc.n == n + 1);
+	CHECK(!layer[0].px[22 * 64 + 22] && layer[1].px[22 * 64 + 22] && layer[0].px[0]);
+	undoDo();
+	CHECK(doc.n == n && docHash() == h);
+	setActive(0);
+	memset(layer[0].px, 0, 64 * 48 * 4);
+	CHECK(areaCopy(false) && doc.n == n);          // nada para copiar
+
+	// contorno: um retangulo sao quatro trechos
+	AntSeg seg[16];
+	CHECK(areaAnts(seg, 16) == 4);
+	CHECK(seg[0].x0 == 20 && seg[0].y0 == 12 && seg[0].x1 == 40 && seg[0].y1 == 12);
+	CHECK(seg[2].x0 == 20 && seg[2].y1 == 32);
+	CHECK(areaAnts(seg, 2) == 2);
+	shapeRect(m, 0, 0, 64, 10);                    // encostada na borda
+	CHECK(!areaCombine(m, AC_NEW) && areaAnts(seg, 16) == 4);
+	areaDrop();
+	CHECK(!areaAnts(seg, 16));
+
+	// documento novo nao herda a selecao
+	shapeRect(m, 1, 1, 5, 5);
+	CHECK(!areaCombine(m, AC_NEW) && areaOn && docFresh(64, 48, 1) && !areaOn);
+}
+
+// pontos coloridos e semitransparentes num retangulo
+static void speckle(u32 *px, int x0, int y0, int x1, int y1)
+{
+	for (int y = y0; y < y1; y++)
+		for (int x = x0; x < x1; x++)
+			px[y * doc.w + x] = (rnd() & ~0xFFu) | (1 + rnd() % 255);
+}
+
+static int differ(const u32 *a, const u32 *b)
+{
+	int n = 0;
+	for (int i = 0; i < doc.w * doc.h; i++) n += a[i] != b[i];
+	return n;
+}
+
+static void testWarp(void)
+{
+	CHECK(docFresh(64, 48, 1) && layerSetKind(&layer[0], LK_RASTER));
+	static u32 src[64 * 48], out[64 * 48];
+	memset(src, 0, sizeof src);
+	speckle(src, 10, 8, 30, 20);
+	int box[4] = { 10, 8, 30, 20 };
+	Pt q[4], c[16];
+
+	// identidade: igual pixel a pixel, na homografia e no retalho
+	boxCorners(box, q);
+	memset(out, 0, sizeof out);
+	warpQuad(out, src, box, q);
+	CHECK(!differ(out, src));
+	patchFrom(c, q);
+	memset(out, 0, sizeof out);
+	warpPatch(out, src, box, c);
+	CHECK(!differ(out, src));
+
+	// andar um numero inteiro de pixels
+	for (int i = 0; i < 4; i++) { q[i].x += 7; q[i].y += 5; }
+	memset(out, 0, sizeof out);
+	warpQuad(out, src, box, q);
+	CHECK(out[13 * 64 + 17] == src[8 * 64 + 10] && out[24 * 64 + 36] == src[19 * 64 + 29]);
+	CHECK(!out[8 * 64 + 10]);
+
+	// espelhar: cantos trocados de lado
+	Pt flip[4] = { { 30, 8 }, { 10, 8 }, { 10, 20 }, { 30, 20 } };
+	CHECK(quadConvex(flip));
+	memset(out, 0, sizeof out);
+	warpQuad(out, src, box, flip);
+	CHECK(out[8 * 64 + 29] == src[8 * 64 + 10] && out[10 * 64 + 10] == src[10 * 64 + 29]);
+
+	// a homografia leva os quatro cantos aonde se pediu
+	Pt from[4], to[4] = { { 3, 2 }, { 50, 9 }, { 44, 40 }, { 8, 30 } };
+	double h[8];
+	boxCorners(box, from);
+	CHECK(homography(from, to, h));
+	for (int i = 0; i < 4; i++) {
+		Pt p = homMap(h, from[i].x, from[i].y);
+		CHECK(fabsf(p.x - to[i].x) < 0.01f && fabsf(p.y - to[i].y) < 0.01f);
+	}
+	CHECK(quadConvex(to));
+	Pt bent[4] = { { 0, 0 }, { 20, 0 }, { 5, 5 }, { 0, 20 } };
+	CHECK(!quadConvex(bent));
+	Pt flat[4] = { { 0, 0 }, { 5, 0 }, { 10, 0 }, { 15, 0 } };
+	CHECK(!quadConvex(flat) && !homography(flat, from, h));
+
+	// quadrilatero e retalho maiores que o canvas nao saem dele (ASan)
+	Pt big[4] = { { -500, -300 }, { 900, -200 }, { 700, 600 }, { -400, 500 } };
+	warpQuad(out, src, box, big);
+	patchFrom(c, big);
+	warpPatch(out, src, box, c);
+	warpQuad(out, src, box, flat);
+
+	// amostra no meio de um pixel opaco e um vazio: metade do alfa, mesma cor
+	u32 two[2] = { 0x80402FFF, 0 };
+	u32 m = sampleBi(two, 2, 1, 1.0f, 0.5f);
+	CHECK((m >> 8) == 0x80402F && abs((int)(m & 0xFF) - 128) <= 1);
+	CHECK(!sampleBi(two, 2, 1, 5, 0.5f) && !sampleBi(two, 2, 1, -3, 0.5f));
+}
+
+static void testFloat(void)
+{
+	CHECK(docFresh(64, 48, 1) && layerSetKind(&layer[0], LK_RASTER));
+	undoClear();
+	static u8 mm[64 * 48];
+	static u32 before[64 * 48];
+	Pt q[4], c[16];
+	u32 *px = layer[0].px;
+
+	CHECK(floatBegin(true));                       // camada vazia
+	speckle(px, 10, 8, 30, 20);
+	memcpy(before, px, sizeof before);
+
+	// cancelar devolve tudo e nao gera passo
+	CHECK(!floatBegin(true) && flBox[0] == 10 && flBox[1] == 8 && flBox[2] == 30 && flBox[3] == 20);
+	CHECK(!px[10 * 64 + 15]);
+	floatCancel();
+	CHECK(!differ(px, before) && !undoCount && !flOpen);
+
+	// aplicar andando 20 px: um passo so, e desfazer volta
+	CHECK(!floatBegin(true));
+	boxCorners(flBox, q);
+	for (int i = 0; i < 4; i++) q[i].x += 20;
+	CHECK(!floatCommit(q, NULL) && undoCount == 1);
+	CHECK(!px[10 * 64 + 15] && px[10 * 64 + 35] == before[10 * 64 + 15]);
+	undoDo();
+	CHECK(!differ(px, before));
+	undoRedo();
+	CHECK(px[10 * 64 + 35] == before[10 * 64 + 15]);
+	undoDo();
+
+	// com selecao, so ela vai, e a selecao vai junto
+	undoClear();
+	shapeRect(mm, 10, 8, 20, 20);
+	CHECK(!areaCombine(mm, AC_NEW) && !floatBegin(true) && flBox[2] == 20);
+	CHECK(px[10 * 64 + 25] == before[10 * 64 + 25] && !px[10 * 64 + 15]);
+	boxCorners(flBox, q);
+	for (int i = 0; i < 4; i++) q[i].y += 24;
+	CHECK(!floatCommit(q, NULL));
+	CHECK(px[34 * 64 + 15] == before[10 * 64 + 15] && !px[10 * 64 + 15]);
+	CHECK(areaOn && areaMask[34 * 64 + 15] == 255 && !areaMask[10 * 64 + 15]);
+	undoDo();                                      // desenho e selecao de uma vez
+	CHECK(!differ(px, before) && areaOn && areaMask[10 * 64 + 15] == 255);
+	areaDrop();
+
+	// retalho: puxar um ponto do meio muda o miolo
+	CHECK(!floatBegin(true));
+	boxCorners(flBox, q);
+	patchFrom(c, q);
+	c[5].x += 6; c[5].y += 4;
+	CHECK(!floatCommit(NULL, c) && differ(px, before) > 20);
+	undoDo();
+	CHECK(!differ(px, before));
+
+	layer[0].locked = true;
+	CHECK(floatBegin(true) == OP_LOCKED && liquifyBegin() == OP_LOCKED);
+	layer[0].locked = false;
+}
+
+static void testLiquify(void)
+{
+	CHECK(docFresh(64, 48, 1) && layerSetKind(&layer[0], LK_RASTER));
+	undoClear();
+	static u32 before[64 * 48];
+	static u8 mm[64 * 48];
+	u32 *px = layer[0].px;
+	for (int y = 0; y < 48; y++)
+		for (int x = 0; x < 64; x++) px[y * 64 + x] = x < 32 ? 0xFF0000FF : 0x0000FFFF;
+	memcpy(before, px, sizeof before);
+
+	CHECK(!liquifyBegin() && !differ(px, before));
+	liquifyDab(LQ_PUSH, 32, 24, 14, 6, 0);         // a borda anda para a direita
+	CHECK(px[24 * 64 + 34] == 0xFF0000FF && px[2 * 64 + 34] == before[2 * 64 + 34]);
+	for (int k = 0; k < 60; k++) liquifyDab(LQ_RESTORE, 32, 24, 30, 0, 0);
+	CHECK(differ(px, before) < 8);
+	liquifyCancel();
+	CHECK(!differ(px, before) && !undoCount);
+
+	// cada pincel mexe so perto de onde passa
+	for (int mode = 0; mode < LQ_RESTORE; mode++) {
+		CHECK(!liquifyBegin());
+		for (int k = 0; k < 10; k++) liquifyDab(mode, 32, 24, 10, 3, 2);
+		bool far = false;
+		for (int y = 0; y < 48; y++)
+			for (int x = 0; x < 64; x++)
+				if (abs(x - 32) > 14 || abs(y - 24) > 14) far = far || px[y * 64 + x] != before[y * 64 + x];
+		CHECK(!far);
+		CHECK(mode == LQ_PINCH || mode == LQ_BLOAT || differ(px, before) > 4);
+		liquifyCancel();
+	}
+
+	// pincel enorme na borda do canvas, muitas vezes (ASan)
+	CHECK(!liquifyBegin());
+	for (int k = 0; k < 400; k++) liquifyDab(k % LQ_N, k % 70 - 3, k % 50 - 1, 100, 40, -40);
+	liquifyCommit();
+	CHECK(!flOpen && !lqField);
+	if (undoCount) undoDo();
+	CHECK(!differ(px, before));
+
+	// a selecao segura o que esta fora dela
+	shapeRect(mm, 0, 0, 64, 24);
+	CHECK(!areaCombine(mm, AC_NEW) && !liquifyBegin());
+	liquifyDab(LQ_PUSH, 32, 24, 14, 8, 0);
+	CHECK(px[20 * 64 + 34] == 0xFF0000FF && px[28 * 64 + 34] == 0x0000FFFF);
+	liquifyCommit();
+	areaDrop();
+}
+
 int main(void)
 {
 	CHECK(docFresh(320, 240, 3));     // antes de tudo: aloca os buffers
@@ -755,6 +1136,12 @@ int main(void)
 	testName();
 	testCompose();
 	testThumb();
+	testShapes();
+	testFlood();
+	testArea();
+	testWarp();
+	testFloat();
+	testLiquify();
 	testLimits();
 
 	// solta tudo, para o LeakSanitizer valer
@@ -762,6 +1149,7 @@ int main(void)
 	for (int i = 0; i < LAYER_MAX; i++) layerFree(&layer[i]);
 	free(strokeBase); free(strokeCov); free(editBase); free(bakeMark); free(tlRaw); free(tlZ);
 	free(pixBefore); free(pixTmp); free(pixZ);
+	free(areaMask); free(areaWork);
 
 	printf("%d verificacoes, %d falhas\n", checks, fails);
 	return fails != 0;

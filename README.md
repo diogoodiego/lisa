@@ -26,6 +26,10 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 - Bloqueio de camadas e de elementos, gravado com o desenho
 - Camada vetorial: o traço vira caminho Bézier, com seleção, giro, edição de nós
   e espessura diferente em cada nó
+- Seleção de pixels: retângulo, elipse, laço, pontos e varinha, com somar,
+  tirar, cruzar, borda suave, expandir e contrair
+- Transformação de pixels: mover, escalar, girar, espelhar, distorcer, deformar
+  e liquify
 - Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
 - Time-lapse de cada desenho
@@ -78,7 +82,7 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 ## Testar
 
 Os módulos sem tela (documento, formato de arquivo, desfazer, operações de
-camada, composição e limites de memória) têm testes que rodam no PC, com
+camada, composição, seleção, transformação e limites de memória) têm testes que rodam no PC, com
 AddressSanitizer:
 
 ```powershell
@@ -161,8 +165,9 @@ A caneta faz o trabalho; os botões só trocam de ferramenta e abrem o menu.
 | Circle Pad ↑/↓ | zoom, de 1× a 8× |
 | Circle Pad ←/→ | espessura do nó escolhido (só na edição de nós) |
 
-D-pad, Select, ZL, ZR e Start não fazem nada no editor. Apertar o botão da
-ferramenta que já está ativa não muda nada.
+O D-pad só age numa transformação (ver [Seleção](#seleção)); Select, ZL, ZR e
+Start não fazem nada no editor. Apertar o botão da ferramenta que já está ativa
+não muda nada.
 
 A tela de cima mostra sempre o canvas inteiro, com um retângulo na área
 ampliada, e as quatro ferramentas com seus botões.
@@ -175,7 +180,7 @@ não fecham o menu; é o único lugar onde eles estão.
 
 | Aba | O que tem |
 |---|---|
-| Ferramenta | tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma e contorno/preenchida |
+| Ferramenta | tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma, contorno/preenchida e **Seleção** |
 | Camadas | a lista de camadas, na tela de baixo inteira (ver [Camadas](#camadas)) |
 | Arquivo | salvar projeto, exportar PNG, exportar SVG, voltar ao início |
 
@@ -238,6 +243,50 @@ troca o que aparece e **Tirar** apaga só a máscara.
 
 No SVG, a camada vetorial leva a opacidade, o modo (`mix-blend-mode`) e a
 máscara e o recorte como `<mask>` com imagem embutida.
+
+### Seleção
+
+Menu (`L`), aba **Ferramenta**, **Seleção**. A barra de baixo escolhe o
+formato; `Y`/`X`/`B`/`A` ou **Fechar** saem da ferramenta e a seleção continua
+valendo.
+
+| Botão | Gesto |
+|---|---|
+| **Ret.**, **Elipse** | arraste de um canto ao outro (`R` trava a proporção) |
+| **Laço** | contorne à mão livre |
+| **Pontos** | toque cada vértice; tocar perto do primeiro, ou **Fechar**, termina |
+| **Varinha** | toque numa cor. A linha de cima tem o limite, **Contíguo**/**Global** e **Camada**/**Tudo** (a imagem inteira) |
+| **Nova**, **Somar**, **Tirar**, **Cruzar** | o que o próximo desenho faz com a seleção atual |
+
+Em **Nova**, um toque com retângulo, elipse ou laço desmarca. O contorno
+tracejado aparece enquanto houver seleção, e o **Pincel**, a **Borracha** e a
+pintura na máscara só pegam dentro dela. Traços vetoriais não são recortados.
+Selecionar, e cada mudança na seleção, são passos do desfazer.
+
+**Ações** abre: **Inverter**, **Apagar**, **Preencher** (cor e opacidade do
+pincel), **Desmarcar**, **Copiar** e **Recortar** (viram uma camada nova),
+**Suavizar**, **Expandir**, **Contrair** (do tamanho em **Passo**, de 1 a
+16 px), **Tudo**, e as transformações abaixo. Sem seleção, apagar, preencher,
+copiar, recortar e transformar valem para a camada inteira.
+
+**Transformar**, **Distorcer** e **Deformar** levantam os pixels selecionados:
+
+| Modo | O que se arrasta |
+|---|---|
+| **Livre** | as oito alças e a bolinha de girar (`R` mantém a proporção, ou gira de 15 em 15°) |
+| **Distor.** | os quatro cantos |
+| **Deform.** | os dezesseis pontos de uma malha |
+
+Arrastar dentro move, fora anda pela vista, e o D-pad move 1 px. A barra tem
+também **Esp. H**, **Esp. V**, **90°**, **Cancelar** e **Aplicar**. Trocar de
+ferramenta ou abrir o menu aplica.
+
+**Liquify** empurra os pixels com a caneta: **Puxar**, **Girar D**, **Girar E**,
+**Apertar**, **Inflar** e **Repor** (devolve ao original), com o tamanho na
+linha de cima.
+
+Apagar, preencher, recortar, transformar e liquify pedem camada raster, visível,
+destravada e sem alfa bloqueado (**Preencher** aceita o alfa bloqueado).
 
 ### Formas
 
@@ -335,7 +384,8 @@ No cartão SD, em `sdmc:/3dsilu/`:
 
 - `<nome>.ilu` — um desenho: as camadas, com caminhos vetoriais e
   máscaras. O formato atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
-  salvar, e aí versões antigas do app não os abrem mais
+  salvar, e aí versões antigas do app não os abrem mais. A seleção não é
+  gravada
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
 - `referencia.png` — se existir, aparece na tela de cima

@@ -54,6 +54,7 @@ static void docReset(void)
 	docFresh(DOC_W, DOC_H, DOC_LAYERS);       // se faltar memoria, fica o atual
 	undoClear();
 	selMode = nodeMode = drag = rot = picker = eraser = dropper = stroking = shapeWin = false;
+	areaLeave();
 	fromShape = false;
 	moveFrom = -1;
 	selPath = nodeIdx = rz = pickSel = retap = -1;

@@ -58,6 +58,10 @@ static Layer layer[LAYER_MAX];
 static int   active;
 static u32  *canvas;       // sempre layer[active].px
 static bool  maskEdit;     // a tinta vai para a mascara da ativa
+// A selecao de pixels (area.h): w x h, 255 dentro. Desligada, vale o canvas todo.
+static u8   *areaMask, *areaWork;
+static bool  areaOn;
+static u32   areaSerial;   // muda quando a selecao muda
 static int   dirtyX0, dirtyY0, dirtyX1, dirtyY1;   // o que mudou na ativa desde o envio
 static bool  projDirty;
 static bool  tlPending;    // ha acao nova para o time-lapse
@@ -257,13 +261,16 @@ static bool docResize(int w, int h)
 	size_t n = (size_t)w * h, zc = n * 2 + 1024;
 	u32 *base = (u32 *)malloc(n * 4), *edit = (u32 *)malloc(n * 4), *mark = (u32 *)malloc(n * 4);
 	u8  *cov = (u8 *)malloc(n), *raw = (u8 *)malloc(n * 2), *z = (u8 *)malloc(zc);
-	if (!base || !edit || !mark || !cov || !raw || !z || !undoResize(w, h)) {
-		free(base); free(edit); free(mark); free(cov); free(raw); free(z);
+	u8  *am = (u8 *)calloc(n, 1), *aw = (u8 *)malloc(n);
+	if (!base || !edit || !mark || !cov || !raw || !z || !am || !aw || !undoResize(w, h)) {
+		free(base); free(edit); free(mark); free(cov); free(raw); free(z); free(am); free(aw);
 		return false;
 	}
 	free(strokeBase); free(editBase); free(bakeMark); free(strokeCov); free(tlRaw); free(tlZ);
 	strokeBase = base; editBase = edit; bakeMark = mark; strokeCov = cov;
 	tlRaw = raw; tlZ = z; tlZCap = zc;
+	free(areaMask); free(areaWork);
+	areaMask = am; areaWork = aw;
 	doc.w = w; doc.h = h;
 	return true;
 }
@@ -277,6 +284,8 @@ static bool docInstall(Layer *nl, int w, int h, int n, int act)
 	for (int i = 0; i < LAYER_MAX; i++) layerFree(&layer[i]);
 	memcpy(layer, nl, (size_t)n * sizeof(Layer));
 	doc.n = n;
+	areaOn = false;
+	areaSerial++;
 	setActive(act);
 	return true;
 }

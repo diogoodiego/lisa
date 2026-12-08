@@ -432,6 +432,24 @@ Hoje só existe seleção de caminhos vetoriais. Esta fase traz seleção de
 pixels. Depende da fase 1, porque "copiar a seleção para uma nova camada"
 precisa de camadas sem limite.
 
+**Feita em 8/12/2026.** Testada no PC (`make test`) e no emulador; falta o
+console. O texto abaixo é o plano. O que ficou diferente dele:
+
+- **2.1** — a ferramenta entra só pelo botão **Seleção** do menu, sem botão
+  físico. A seleção não é gravada no arquivo. O pincel e a borracha respeitam a
+  seleção em camada raster e na máscara; traço vetorial, a prévia do arrasto
+  das formas e o **Limpar** da camada a ignoram. O contorno é extraído como
+  trechos retos emendados, aparece só na tela de baixo e, em curvas, é um
+  xadrez que anda.
+- **2.5** — copiar e recortar criam a camada num passo só; não há área de
+  transferência.
+- **2.6** — a prévia não aplica a máscara nem o recorte da camada. A seleção
+  acompanha o resultado, limitada à caixa do conteúdo.
+- **2.7** — voltar para **Livre** parte da caixa em volta da forma atual. As
+  bordas do deformar não são suavizadas.
+- **2.8** — o arraste já reamostra em resolução cheia, sem prévia reduzida. O
+  desempenho no console não foi medido.
+
 ### 2.1 Máscara de seleção e contorno animado
 
 - `u8 sel[w×h]` global, 0 a 255 (borda suave possível). Vazia = tudo

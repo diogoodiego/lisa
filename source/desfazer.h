@@ -6,6 +6,7 @@
 //  - copia dos nos: edicao de um caminho;
 //  - copia da lista: apagar, reordenar, agrupar, mexer num grupo;
 //  - camada: uma que entrou ou saiu do documento;
+//  - selecao: a de antes (ou nenhuma), comprimida;
 //  - atributos: opacidade, modo, estados, nome e tipo;
 //  - ordem: duas camadas vizinhas que trocaram de lugar.
 //
@@ -25,7 +26,7 @@
 
 #define UNDO_MAX 256
 
-enum { UK_PIXELS, UK_PATHS, UK_NODES, UK_LIST, UK_MASK, UK_SLOT, UK_ATTR, UK_ORDER };
+enum { UK_PIXELS, UK_PATHS, UK_NODES, UK_LIST, UK_MASK, UK_SEL, UK_SLOT, UK_ATTR, UK_ORDER };
 
 typedef struct {
 	u8    kind, layer;
@@ -367,6 +368,18 @@ static bool undoStep(int at)
 	int    li = e->layer;
 	Layer *L = &layer[li];
 	size_t n = (size_t)CANVAS_W * CANVAS_H;
+	if (e->kind == UK_SEL) {                       // nao muda o desenho
+		u8 *z = NULL;
+		u32 zl = 0;
+		if (areaOn && !(z = pixPack(areaMask, n, &zl))) return false;
+		if (e->z && !pixUnpack(areaMask, n, e->z, e->zLen)) { free(z); return false; }
+		areaOn = e->z != NULL;
+		areaSerial++;
+		free(e->z);
+		undoBytes = undoBytes - e->bytes + zl;
+		e->z = z; e->zLen = e->bytes = zl;
+		return true;
+	}
 	projDirty = tlPending = true;
 	if (e->kind != UK_SLOT) L->thumbDirty = true;
 

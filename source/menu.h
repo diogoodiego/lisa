@@ -9,13 +9,17 @@ static bool swallow;     // o toque ja consumido nao chega ao canvas
 
 static int curTool(void)
 {
+	if (areaMode) return -1;               // a selecao nao e uma das quatro abas
 	if (selMode || nodeMode) return TAB_MOVE;
 	return tool ? TAB_SHAPES : eraser ? TAB_ERASE : TAB_PEN;
 }
 
-// Fecha menu e janelas e larga qualquer gesto pela metade.
+// Fecha menu e janelas, aplica a transformacao aberta e larga qualquer gesto
+// pela metade.
 static void closeWindows(void)
 {
+	xformFinish();
+	areaCancelGesture();
 	menuOpen = shapeWin = false;
 	if (picker) {
 		picker = false;
@@ -53,6 +57,7 @@ static void setTool(int t)
 {
 	bool back = fromShape && selMode && tool;
 	closeWindows();
+	areaLeave();                             // a selecao em si continua
 	if (t == TAB_MOVE) maskEdit = false;      // o mover trata dos caminhos
 	if (t == TAB_SHAPES) {
 		if (curTool() == TAB_SHAPES) return;
@@ -188,6 +193,7 @@ static void menuToolTab(int x, int row)
 			eraser = false;                       // escolher cor e querer pintar
 		} else if (x >= 140) {                    // conta-gotas
 			if (curTool() == TAB_MOVE) setTool(TAB_PEN);
+			areaLeave();
 			menuOpen = false;
 			dropper = true;
 		} else if (x >= SL_X) {                   // o painel completo
@@ -199,11 +205,14 @@ static void menuToolTab(int x, int row)
 		if (x >= SL_X) smoothSet((x - SL_X) / 52 > 3 ? 3 : (x - SL_X) / 52);
 		break;
 	case 4:
-		if (x >= 220) {
+		if (x >= 242) {                           // a selecao de pixels
+			areaEnter();
+		} else if (x >= 200) {
 			shapeFilled = !shapeFilled;
 		} else if (x >= SL_X) {
 			leaveMove();
-			tool = SH_RECT + ((x - SL_X) / 40 > 2 ? 2 : (x - SL_X) / 40);
+			areaLeave();
+			tool = SH_RECT + ((x - SL_X) / 34 > 2 ? 2 : (x - SL_X) / 34);
 			eraser = dropper = false;
 		}
 		break;
@@ -291,8 +300,11 @@ static void menuDrawTool(C2D_TextBuf buf)
 
 	y = MN_BODY_Y + 4 * MN_ROW + 2;
 	for (int i = 0; i < 3; i++)
-		menuButton(buf, SL_X + i * 40, y, 38, 24, IC_RECT + i, NULL, tool == SH_RECT + i, false);
-	menuButton(buf, 220, y, 84, 24, IC_NONE, shapeFilled ? "Preenchida" : "Contorno", false, false);
+		menuButton(buf, SL_X + i * 34, y, 32, 24, IC_RECT + i, NULL,
+		           !areaMode && tool == SH_RECT + i, false);
+	// cheio ou so o contorno
+	menuButton(buf, 200, y, 38, 24, shapeFilled ? IC_FILL : IC_RECT, NULL, false, false);
+	menuButton(buf, 242, y, 64, 24, IC_NONE, "Sele\xC3\xA7\xC3\xA3o", areaMode, false);
 }
 
 static void menuDraw(C2D_TextBuf buf)

@@ -15,7 +15,8 @@
 
 #pragma once
 
-#define VT_MAX     12
+#define VT_MAX     13
+#define VT_FLOAT   12        // o que flutua numa transformacao
 #define VT_ACTIVE  0
 #define VT_BELOW   1
 #define VT_ABOVE   2
@@ -48,6 +49,12 @@ static C3D_Tex   thumbTex;
 static Tex3DS_SubTexture thumbSub[2 * LAYER_MAX];   // camadas, depois mascaras
 
 static void vistaInvalidate(void) { viewDirty = true; }
+
+// A tela que esta sendo desenhada, e o que vai logo acima da parte viva (a
+// previa de uma transformacao).
+static C3D_RenderTarget *vistaScene;
+static float vistaSceneW;
+static void (*vistaFloat)(float x, float y, float s, float z);
 
 static int potOf(int v)
 {
@@ -179,7 +186,7 @@ static void zoomBuild(void)
 		bool curves = i < doc.n && i != active && curvesLayer(i);
 		if (i < doc.n && i != active && !curves) continue;
 		if (runSeen(start, i)) {
-			if (next >= VT_MAX || !vtRun(next, start, i)) { zoomN = 0; return; }
+			if (next >= VT_FLOAT || !vtRun(next, start, i)) { zoomN = 0; return; }
 			zoomView[zoomN++] = (ViewItem){ VI_TEX, next++ };
 		}
 		start = i + 1;
@@ -257,7 +264,10 @@ static void vistaImage(const ViewItem *it, float x, float y, float z, float s)
 // O desenho inteiro em bitmap: previas da tela de cima.
 static void vistaDraw(float x, float y, float z, float s)
 {
-	for (int k = 0; k < viewN; k++) vistaImage(&view[k], x, y, z + k * 0.01f, s);
+	for (int k = 0; k < viewN; k++) {
+		vistaImage(&view[k], x, y, z + k * 0.01f, s);
+		if (view[k].kind == VI_LIVE && vistaFloat) vistaFloat(x, y, s, z + k * 0.01f + 0.005f);
+	}
 }
 
 // A tela de baixo, na vista (vx, vy, vz). Durante o traco a ativa e sempre o
@@ -273,6 +283,7 @@ static void vistaDrawCanvas(bool stroke)
 		              (it[k].kind == VI_LIVE && zoomed && !stroke && !composed && curvesLayer(active));
 		if (!curves) {
 			vistaImage(&it[k], -vx * vz, -vy * vz, z, vz);
+			if (it[k].kind == VI_LIVE && vistaFloat) vistaFloat(-vx * vz, -vy * vz, vz, z + 0.005f);
 			continue;
 		}
 		const Layer *L = &layer[it[k].kind == VI_CURVES ? it[k].at : active];
