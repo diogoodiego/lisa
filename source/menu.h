@@ -1,4 +1,4 @@
-// Controles do editor: as quatro ferramentas (Y X B A), o menu do L, a barra
+// Controles do editor: as quatro ferramentas (nas setas), o menu do L, a barra
 // de acoes da selecao e a espessura do no no Circle Pad. Incluido por main.c
 // depois de elementos.h.
 #pragma once

@@ -35,14 +35,14 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
   tirar, cruzar, borda suave, expandir e contrair
 - Transformação de pixels: mover, escalar, girar, espelhar, distorcer, deformar
   e liquify
-- Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro;
+- Zoom contínuo de 0,25× a 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro;
   os traços vetoriais continuam nítidos com qualquer pincel
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
 - Time-lapse de cada desenho
 - Camada de referência: até 8 imagens (PNG ou JPG) no canvas, que se movem,
   redimensionam, giram e espelham, e ficam fora do PNG e do time-lapse
 - Retângulo, elipse e linha por arrasto, com alças para redimensionar
-- Forma automática: segurar a caneta no fim do traço o transforma em linha,
+- Forma automática (opcional): segurar a caneta no fim do traço o transforma em linha,
   elipse, polígono ou arco
 - Simetria (vertical, horizontal, quadrantes e radial), grade quadrada ou
   isométrica e perspectiva de até três pontos de fuga com traço assistido
@@ -169,28 +169,29 @@ A caneta faz o trabalho; os botões só trocam de ferramenta e abrem o menu.
 
 | Botão | Ação |
 |---|---|
-| Y | Mover |
-| X | Pincel |
-| B | Borracha |
-| A | Formas |
+| ← | Mover |
+| ↑ | Pincel |
+| ↓ | Borracha |
+| → | Formas |
 | L | abre e fecha o menu na tela de baixo |
 | R (segurar) | trava a proporção: quadrado, círculo, linha em 45°, ou a proporção ao redimensionar |
-| Circle Pad ↑/↓ | zoom, de 1× a 8× |
+| Circle Pad ↑/↓ | zoom, de 0,25× a 8× |
 | Circle Pad ←/→ | espessura do nó escolhido (só na edição de nós) |
 
-Na **Caneta**, no **Texto** e no ajuste das guias, `B` não troca para a
-Borracha: conclui o caminho, cancela o texto ou fecha o ajuste.
+As setas são as do D-pad, na mão que não segura a caneta. Na **Caneta**, no
+**Texto** e no ajuste das guias, `↓` não troca para a Borracha: conclui o
+caminho, cancela o texto ou fecha o ajuste.
 
-O D-pad só age numa transformação (ver [Seleção](#seleção)); Select, ZL, ZR e
-Start não fazem nada no editor. Apertar o botão da ferramenta que já está ativa
-não muda nada.
+A, B, X e Y só agem numa transformação (ver [Seleção](#seleção)); Select, ZL, ZR
+e Start não fazem nada no editor. Apertar o botão da ferramenta que já está
+ativa não muda nada.
 
 A tela de cima mostra sempre o canvas inteiro, com um retângulo na área
 ampliada, e as quatro ferramentas com seus botões.
 
 ### Menu (L)
 
-Fica aberto até `L` de novo ou um toque fora dele. `Y`/`X`/`B`/`A` fecham e
+Fica aberto até `L` de novo ou um toque fora dele. As setas fecham e
 trocam de ferramenta. **Desfazer** e **Refazer** ficam no alto das quatro abas e
 não fecham o menu; é o único lugar onde eles estão.
 
@@ -198,7 +199,7 @@ não fecham o menu; é o único lugar onde eles estão.
 |---|---|
 | Ferramenta | **Pincel** e **Balde**, tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma, contorno/preenchida e **Seleção** |
 | Camadas | a lista de camadas, na tela de baixo inteira (ver [Camadas](#camadas)) |
-| Criar | **Caneta**, **Texto**, forma automática (**Auto**), simetria, grade, perspectiva e ajuste das guias |
+| Criar | **Caneta**, **Texto**, forma automática (**Forma auto**), simetria, grade, perspectiva e ajuste das guias |
 | Arquivo | salvar projeto, exportar PNG, exportar SVG, voltar ao início |
 
 **Suavização:** não, leve (padrão), média ou forte. Quanto mais forte, mais o
@@ -214,6 +215,10 @@ tamanho em que ele sai (acompanha o zoom). Na camada vetorial, a Borracha apaga
 o caminho tocado.
 
 ### Zoom
+
+O Circle Pad vai de 0,25× a 8×. Em 1× o zoom para e o papel volta ao lugar:
+solte e empurre de novo para seguir. Abaixo de 1× o papel fica menor que a tela,
+com folga em volta para chegar às bordas.
 
 Com zoom, o que está em camada vetorial é redesenhado das curvas na resolução da
 tela, com o pincel, a opacidade, a máscara e o modo de cada camada. A imagem
@@ -337,9 +342,9 @@ de imagens. Toque num nome para ver na tela de cima; toque de novo, ou em
 
 A barra de baixo tem **Adicionar**, **Remover**, **Espelhar**, **P/ cima** (na
 frente das outras imagens), a opacidade da camada (100, 75, 50 e 25%) e
-**Concluir**. `B` também conclui, e o app volta para a camada em que você
+**Concluir**. `↓` também conclui, e o app volta para a camada em que você
 desenhava. Para ajustar de novo, toque **Refer.**, ou escolha a camada e aperte
-`Y`.
+`←`.
 
 As imagens aparecem na tela e nas miniaturas, e o conta-gotas pega a cor delas.
 Elas **não entram no time-lapse nem no PNG exportado**, e o balde, o borrar e a
@@ -356,7 +361,7 @@ aplicada.
 ### Seleção
 
 Menu (`L`), aba **Ferramenta**, **Seleção**. A barra de baixo escolhe o
-formato; `Y`/`X`/`B`/`A` ou **Fechar** saem da ferramenta e a seleção continua
+formato; as setas ou **Fechar** saem da ferramenta e a seleção continua
 valendo.
 
 | Botão | Gesto |
@@ -386,7 +391,8 @@ copiar, recortar e transformar valem para a camada inteira.
 | **Distor.** | os quatro cantos |
 | **Deform.** | os dezesseis pontos de uma malha |
 
-Arrastar dentro move, fora anda pela vista, e o D-pad move 1 px. A barra tem
+Arrastar dentro move, fora anda pela vista, e X, B, Y e A movem 1 px (cima, baixo,
+esquerda e direita). A barra tem
 também **Esp. H**, **Esp. V**, **90°**, **Cancelar** e **Aplicar**. Trocar de
 ferramenta ou abrir o menu aplica.
 
@@ -399,22 +405,22 @@ destravada e sem alfa bloqueado (**Preencher** aceita o alfa bloqueado).
 
 ### Formas
 
-`A` abre a janela: toque em retângulo, elipse ou linha e escolha contorno ou
+`→` abre a janela: toque em retângulo, elipse ou linha e escolha contorno ou
 preenchido. Arraste de um canto ao outro; segure `R` para travar a proporção.
 
-Em camada vetorial a forma fica selecionada, no Mover; `A` volta direto a
+Em camada vetorial a forma fica selecionada, no Mover; `→` volta direto a
 desenhar a mesma forma. Para trocar de forma, use a aba **Ferramenta** do menu.
 Em camada raster ela vira pixels.
 
 ### Forma automática
 
-Com o **Pincel**, pare a caneta no fim do traço sem tirá-la da tela: depois de
+Vem desligada; ligue em **Forma auto**, na aba **Criar**. Com o **Pincel**, pare a caneta no fim do traço sem tirá-la da tela: depois de
 0,4 s o rabisco vira linha, círculo ou elipse, triângulo, quadrilátero, arco ou
 polilinha, e o nome aparece na tela de cima. Ainda segurando, arraste para mudar
 o tamanho e girar; `R` força círculo, quadrado, triângulo equilátero ou linha em
 45°. Em camada vetorial sai um caminho comum, editável; na raster, a forma é
-pintada com o pincel escolhido. **Auto**, na aba **Criar**, liga e desliga. Não
-vale para a Borracha, **Misturar** e **Borrar**.
+pintada com o pincel escolhido. Não vale para a Borracha, **Misturar** e
+**Borrar**.
 
 ### Simetria
 
@@ -447,7 +453,7 @@ são gravadas com o desenho e não saem no PNG nem no SVG.
 
 Aba **Criar**, **Caneta**. Um toque põe um nó de quina; tocar e arrastar põe um
 nó liso e puxa as alças. Tocar no primeiro nó fecha o caminho. **Fechar**,
-**Concluir** ou `B` terminam, **Apagar nó** tira o último e **Sair** conclui e
+**Concluir** ou `↓` terminam, **Apagar nó** tira o último e **Sair** conclui e
 deixa a ferramenta. Enquanto o caminho está aberto, cada nó é um passo do
 desfazer; terminado, o caminho inteiro é um passo só. Em camada raster ele vira
 pixels.
@@ -457,7 +463,7 @@ pixels.
 Aba **Criar**, **Texto**: o teclado abre (até 100 letras, várias linhas) e o
 texto aparece no meio da vista. Arraste para posicionar; a barra de baixo tem
 **Fonte**, **A -**/**A +**, o alinhamento, **Editar**, **Cor**, o espaço entre
-letras e entre linhas, **Cancelar** e **Colocar**. `B` cancela; trocar de
+letras e entre linhas, **Cancelar** e **Colocar**. `↓` cancela; trocar de
 ferramenta ou abrir o menu coloca.
 
 Em camada vetorial cada letra vira um caminho preenchido, e o texto é um grupo
@@ -536,9 +542,9 @@ desfazer também age numa camada bloqueada.
 ### Tela inicial
 
 Lista os desenhos do cartão. Toque numa linha para ver a prévia na tela de
-cima; toque de novo, ou aperte `A`, para abrir. A barra de baixo cria, abre,
-duplica, renomeia, apaga, passa o time-lapse (`A` pausa, `B` sai) e rola a
-lista. `B` cancela as janelas e `Start` fecha o app.
+cima; toque de novo, ou aperte `→`, para abrir. A barra de baixo cria, abre,
+duplica, renomeia, apaga, passa o time-lapse (`→` pausa, `↓` sai) e rola a
+lista. `↓` cancela as janelas e `Start` fecha o app.
 
 Desenho novo: toque em **Raster** (pixels) ou **Vetor** (curvas editáveis). A
 escolha vale para as três camadas iniciais; a aba **Camadas** cria de qualquer
@@ -571,6 +577,6 @@ No cartão SD, em `sdmc:/3dsilu/`:
   camada de referência
 - `referencias/` — as imagens da camada de referência. Renomear ou apagar uma
   deixa o quadriculado nos desenhos que a usam
-- `suavizacao.cfg` — a suavização, a corda, a média e o **Auto** escolhidos
+- `suavizacao.cfg` — a suavização, a corda, a média e a **Forma auto** escolhidos
 - `fontes/` — as suas fontes `.ttf`
 - `pinceis/` — os seus pincéis e as imagens deles

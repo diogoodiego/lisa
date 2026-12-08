@@ -348,8 +348,8 @@ enum { HA_NEW, HA_OPEN, HA_COPY, HA_RENAME, HA_DELETE, HA_PLAY, HA_UP, HA_DOWN, 
 static bool homeInput(u32 kDown, bool *open)
 {
 	if (playFile) {
-		if (kDown & (KEY_B | KEY_START | KEY_TOUCH)) playStop();
-		if (kDown & KEY_A) playPaused = !playPaused;
+		if (kDown & (KEY_DDOWN | KEY_START | KEY_TOUCH)) playStop();
+		if (kDown & KEY_DRIGHT) playPaused = !playPaused;
 		if (playFile && !playPaused && ++playTick >= 6) {   // 10 quadros por segundo
 			playTick = 0;
 			if (!playStep()) playPaused = true;             // fica no ultimo
@@ -359,17 +359,17 @@ static bool homeInput(u32 kDown, bool *open)
 	touchPosition t = { 0, 0 };
 	if (kDown & KEY_TOUCH) hidTouchRead(&t);
 	if (askDelete) {
-		bool yes = (kDown & KEY_A) ||
+		bool yes = (kDown & KEY_DRIGHT) ||
 		           ((kDown & KEY_TOUCH) && t.py >= 130 && t.py < 170 && t.px >= 60 && t.px < 150);
-		bool no  = !yes && (kDown & (KEY_B | KEY_TOUCH));
+		bool no  = !yes && (kDown & (KEY_DDOWN | KEY_TOUCH));
 		if (yes) fileDelete();
 		if (yes || no) askDelete = false;
 		return true;
 	}
 	if (askNew) {
 		int pick = -1;
-		if (kDown & KEY_A) pick = newKind;
-		if (kDown & KEY_B) askNew = false;
+		if (kDown & KEY_DRIGHT) pick = newKind;
+		if (kDown & KEY_DDOWN) askNew = false;
 		if (kDown & KEY_TOUCH) {
 			if (t.py >= 90 && t.py < 170 && t.px >= 40 && t.px < 155)       pick = LK_RASTER;
 			else if (t.py >= 90 && t.py < 170 && t.px >= 165 && t.px < 280) pick = LK_VECTOR;
@@ -396,7 +396,7 @@ static bool homeInput(u32 kDown, bool *open)
 			}
 		}
 	}
-	if (kDown & KEY_A) act = nFiles ? HA_OPEN : HA_NEW;
+	if (kDown & KEY_DRIGHT) act = nFiles ? HA_OPEN : HA_NEW;
 
 	bool ok = true;
 	switch (act) {
@@ -429,7 +429,7 @@ static void homeDrawTop(C2D_TextBuf buf)
 	C2D_DrawRectSolid(x, 0, 0.1f, CANVAS_W * k, CANVAS_H * k, UI_WHITE);
 	if (playFile) {
 		C2D_DrawImageAt(playImg, x, 0, 0.2f, NULL, k, k);
-		const Hint h[] = { { "A", playPaused ? IC_PLAY : IC_PAUSE }, { "B", IC_BACK } };
+		const Hint h[] = { { ">", playPaused ? IC_PLAY : IC_PAUSE }, { "_", IC_BACK } };
 		uiLegend(buf, h, 2, 216, 24);
 		return;
 	}
@@ -446,7 +446,7 @@ static void homeDrawTop(C2D_TextBuf buf)
 		float w = uiTextW(buf, &t, s, 0.42f);
 		uiText(&t, 200 - w / 2, 7, 0.5f, 0.42f, UI_TEXT);
 	}
-	static const Hint d[] = { { "A", IC_OPEN }, { "Start", IC_POWER } };
+	static const Hint d[] = { { ">", IC_OPEN }, { "Start", IC_POWER } };
 	uiLegend(buf, d, 2, 216, 24);
 }
 

@@ -292,10 +292,10 @@ static void xformInput(u32 kDown, u32 kHeld)
 	if (xfMode == XM_LIQUIFY) { liquifyInput(kDown, kHeld); return; }
 
 	// o D-pad anda um pixel, para o que a caneta nao acerta
-	if (kDown & KEY_DLEFT)  xfShift(-1, 0);
-	if (kDown & KEY_DRIGHT) xfShift(1, 0);
-	if (kDown & KEY_DUP)    xfShift(0, -1);
-	if (kDown & KEY_DDOWN)  xfShift(0, 1);
+	if (kDown & KEY_Y) xfShift(-1, 0);
+	if (kDown & KEY_A) xfShift(1, 0);
+	if (kDown & KEY_X) xfShift(0, -1);
+	if (kDown & KEY_B) xfShift(0, 1);
 
 	if (!(kHeld & KEY_TOUCH)) { xfGrab = GR_NONE; hand = false; return; }
 	touchPosition t;

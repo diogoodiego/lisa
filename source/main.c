@@ -79,7 +79,7 @@ static void bucketEnter(void), bucketLeave(void), bucketCancel(void);
 // As ferramentas de construcao (construir.h): caneta, texto e ajuste das guias
 enum { BM_NONE, BM_PEN, BM_TEXT, BM_GUIDES, BM_REF };
 static int    buildMode;
-static bool   quickShapes = true;     // segurar o traco vira forma
+static bool   quickShapes;            // segurar o traco vira forma, se ligado
 static Mirror liveMir;                // o espelho ao vivo do caminho em edicao
 static void buildLeave(void), buildDiscard(void);
 static void refEnter(void), refLeave(void);   // referencias.h
@@ -125,6 +125,8 @@ static int  pickWidth0;
 static struct { u32 rgb; float h, s, v; int op, r; } saved;
 static float dragX, dragY;
 static float curX = SCR_W / 2, curY = SCR_H / 2;
+#define ZOOM_MIN 0.25f            // o papel a um quarto, com folga em volta
+#define ZOOM_MAX 8.0f
 static float vz = 1, vx, vy;      // vista da tela de baixo: zoom e canto
 static float colH = 0.0f, colS = 0.0f, colV = 0.12f;
 
@@ -405,8 +407,8 @@ static void bakeLayer(int li)
 // -------------------------------------------------------- modo nos
 //
 // O risco nº 2 do projeto: acertar um no de 5 px numa tela resistiva sem
-// hover. A resposta e nao depender da mira - L/R andam pela sequencia de nos,
-// o D-pad empurra e o zoom aproxima. A caneta arrasta o no ou a alca tocada.
+// hover. A resposta e o zoom, que aproxima. A caneta arrasta o no ou a alca
+// tocada.
 
 enum { GRAB_NONE, GRAB_NODE, GRAB_IN, GRAB_OUT };
 
@@ -1375,7 +1377,8 @@ static void smoothLoad(void)
 	size_t n = fread(s, 1, 6, f);
 	fclose(f);
 	if (n && s[0] >= '0' && s[0] < '0' + SMOOTH_N) smoothing = s[0] - '0';
-	if (n >= 6) quickShapes = s[5] != '0';
+	// '1' era o que se gravava quando vinha ligada sozinha: nao conta
+	if (n >= 6) quickShapes = s[5] == '2';
 	if (n < 5) return;
 	int rope = (s[1] - '0') * 10 + s[2] - '0', avg = (s[3] - '0') * 10 + s[4] - '0';
 	if (rope >= 0 && rope <= ROPE_MAX) ropeLen = rope;
@@ -1387,7 +1390,7 @@ static void smoothSave(void)
 	mkdir("sdmc:/3dsilu", 0777);
 	FILE *f = fopen(SMOOTH_CFG, "wb");
 	if (!f) return;
-	fprintf(f, "%d%02d%02d%d", smoothing, ropeLen, avgLen, quickShapes);
+	fprintf(f, "%d%02d%02d%d", smoothing, ropeLen, avgLen, quickShapes ? 2 : 0);
 	fclose(f);
 }
 
@@ -1416,7 +1419,7 @@ static bool menuOpen;
 // Tela de cima: as quatro ferramentas e, acima delas, o botao do menu.
 static void drawBar(C2D_TextBuf buf)
 {
-	static const char *const key[TAB_N] = { "Y", "X", "B", "A" };
+	static const char *const key[TAB_N] = { "<", "^", "_", ">" };     // as setas
 	C2D_DrawRectSolid(0, UI_HINT_Y, 0.6f, 400, UI_HINT_H, UI_BG);
 	float x = 4 + uiKey(buf, "L", 4, UI_HINT_Y + 3, 0.65f, UI_SURF2, UI_TEXT, true);
 	C2D_Text t;
@@ -1514,17 +1517,18 @@ int main(void)
 		}
 		int modal = menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : brushScreen ? 5 : 0;
 
-		// L e Y/X/B/A valem em todo o editor, menos no meio de um traco
+		// L e as setas valem em todo o editor, menos no meio de um traco. So o
+		// D-pad: KEY_UP e companhia incluem o Circle Pad, que e o zoom
 		if (!atHome && healthy && pen != 1 && pen != 2 && pen != 4 && !drag && !grabbed) {
 			if (kDown & KEY_L) {
 				if (menuOpen) menuOpen = false;
 				else          menuShow();
-			} else if (buildMode && !menuOpen && (kDown & KEY_B)) {
+			} else if (buildMode && !menuOpen && (kDown & KEY_DDOWN)) {
 				buildBack();
-			} else if (kDown & KEY_Y) setTool(TAB_MOVE);
-			else if (kDown & KEY_X)   setTool(TAB_PEN);
-			else if (kDown & KEY_B)   setTool(TAB_ERASE);
-			else if (kDown & KEY_A)   setTool(TAB_SHAPES);
+			} else if (kDown & KEY_DLEFT) setTool(TAB_MOVE);
+			else if (kDown & KEY_DUP)     setTool(TAB_PEN);
+			else if (kDown & KEY_DDOWN)   setTool(TAB_ERASE);
+			else if (kDown & KEY_DRIGHT)  setTool(TAB_SHAPES);
 		}
 
 		// Circle Pad: cima/baixo e zoom; para os lados, a espessura do no
@@ -1539,11 +1543,14 @@ int main(void)
 		if (buildMode == BM_GUIDES && !menuOpen) {
 			guidePad(pad.dy);
 		} else if (!atHome && !elemOpen && !brushScreen) {
+			static bool zoomHold;          // parou em 1x: so segue depois de soltar
+			if (padY <= 30) zoomHold = false;
 			float nz = vz;
-			if (padY > 30 && !padHeld) {
+			if (padY > 30 && !padHeld && !zoomHold) {
 				// no curso todo, dobra em cerca de meio segundo
-				nz = fminf(fmaxf(vz * powf(2.0f, pad.dy / 4500.0f), 1), 8);
-				if (pad.dy < 0 && nz < 1.03f) nz = 1;
+				nz = fminf(fmaxf(vz * powf(2.0f, pad.dy / 4500.0f), ZOOM_MIN), ZOOM_MAX);
+				// 1x e uma parada, para quem chega por qualquer lado
+				if ((pad.dy < 0 && vz > 1 && nz < 1.03f) || (pad.dy > 0 && vz < 1 && nz > 0.97f)) nz = 1;
 			}
 			if (nz != vz && pen != 2 && pen != 4 && !drag && !areaDragging && !xfGrab && !lqPen && !bkPen) {
 				// o ponto de ancora fica parado na tela: o ultimo toque na selecao
@@ -1554,9 +1561,13 @@ int main(void)
 				vx = ax - (ax - vx) * vz / nz;
 				vy = ay - (ay - vy) * vz / nz;
 				vz = nz;
+				if (nz == 1) { vx = vy = 0; zoomHold = true; }   // o papel inteiro, no lugar
 			}
-			// afastar ate o fim devolve o papel inteiro, no lugar
-			if (nz <= 1 && pad.dy < -30 && !padHeld) vx = vy = 0;
+			// afastar ate o fim centra o papel
+			if (vz <= ZOOM_MIN && pad.dy < -30 && !padHeld) {
+				vx = (CANVAS_W - SCR_W / vz) / 2;
+				vy = (CANVAS_H - SCR_H / vz) / 2;
+			}
 			viewClamp();
 		}
 
@@ -2012,7 +2023,8 @@ int main(void)
 				uiRound(4, 4, qw + 16, 20, 6, UI_SURF, 0.55f);
 				uiText(&qt, 12, 6, 0.58f, 0.55f, UI_TEXT);
 			}
-			if (vz > 1 || vx != 0 || vy != 0) {
+			// o retangulo da vista, quando ela nao pega o papel todo
+			if (vx > 0 || vy > 0 || vx + SCR_W / vz < CANVAS_W || vy + SCR_H / vz < CANVAS_H) {
 				float x0 = fmaxf(vx, 0) * k, x1 = fminf(vx + SCR_W / vz, CANVAS_W) * k;
 				float y0 = fmaxf(vy, 0) * k, y1 = fminf(vy + SCR_H / vz, CANVAS_H) * k;
 				box(x0, y0, x1 - x0, y1 - y0, UI_ACCENT, 0.4f);
@@ -2077,10 +2089,10 @@ int main(void)
 				else      refDraw(&ref, 272.0f, 132.0f, 120.0f, 62.0f);
 			}
 			if (maskEdit) {
-				uiRound(52, 170, 196, 18, 4, UI_SURF, 0.55f);
 				C2D_Text t;
-				float tw = uiTextW(textBuf, &t, "M\xC3\xA1scara: X esconde, B mostra", 0.44f);
-				uiText(&t, 150 - tw / 2, 172, 0.58f, 0.44f, UI_TEXT);
+				float tw = uiTextW(textBuf, &t, "M\xC3\xA1scara: pincel esconde, borracha mostra", 0.42f);
+				uiRound(140 - tw / 2, 170, tw + 20, 18, 4, UI_SURF, 0.55f);
+				uiText(&t, 150 - tw / 2, 172, 0.58f, 0.42f, UI_TEXT);
 			}
 
 			// desfazer: um traco por passo, na base da previa
@@ -2107,10 +2119,10 @@ int main(void)
 					text(textBuf, s, 10, 5, 0.58f, UI_TEXT);
 				}
 			}
-			// ampliado: o fator e como mover a vista
-			if (vz > 1) {
+			// fora de 1x: o fator
+			if (vz != 1) {
 				char s[12];
-				snprintf(s, sizeof s, "%.1fx", vz);
+				snprintf(s, sizeof s, vz < 1 ? "%.2fx" : "%.1fx", vz);
 				uiRound(4, 170, 44, 18, 4, UI_SURF, 0.55f);
 				text(textBuf, s, 9, 171, 0.58f, UI_TEXT);
 			}

@@ -808,7 +808,7 @@ static void buildInput(u32 kDown, u32 kHeld)
 	else                           guideInput(kDown, kHeld);
 }
 
-// B conclui a caneta e a referencia, desiste do texto e fecha o ajuste das
+// A seta para baixo conclui a caneta e a referencia, desiste do texto e fecha o ajuste das
 // guias. Na lista de imagens, volta.
 static void buildBack(void)
 {
@@ -827,10 +827,10 @@ static void menuBuildTab(int x, int row)
 {
 	switch (row) {
 	case 0:
-		if (x >= 240) {
+		if (x >= 216) {
 			quickShapes = !quickShapes;
 			smoothSave();
-		} else if (x >= 168) {
+		} else if (x >= 164) {
 			menuOpen = false;
 			textEnter();
 		} else if (x >= SL_X) {
@@ -884,9 +884,9 @@ static void menuDrawBuild(C2D_TextBuf buf)
 	for (int i = 0; i < 6; i++) menuLabel(buf, row[i], 18, MN_BODY_Y + i * MN_ROW + 5, UI_MUTED);
 
 	float y = MN_BODY_Y + 1;
-	menuButton(buf, SL_X, y, 70, 22, IC_NODES, "Caneta", buildMode == BM_PEN, false);
-	menuButton(buf, 168, y, 70, 22, IC_NONE, "Texto", false, false);
-	menuButton(buf, 240, y, 66, 22, IC_NONE, "Auto", quickShapes, false);
+	menuButton(buf, SL_X, y, 66, 22, IC_NODES, "Caneta", buildMode == BM_PEN, false);
+	menuButton(buf, 164, y, 50, 22, IC_NONE, "Texto", false, false);
+	menuButton(buf, 216, y, 90, 22, IC_NONE, "Forma auto", quickShapes, false);
 
 	y += MN_ROW;
 	for (int i = 0; i < SYM_N; i++)
