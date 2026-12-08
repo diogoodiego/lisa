@@ -216,8 +216,9 @@ static void layersInput(u32 kDown, u32 kHeld)
 		else if (x < 76)  { history(1);  clFollow(); }
 		else if (clSheet) { if (x >= 284) clSheet = false; }
 		else if (x >= 284)  menuOpen = false;
-		else if (x >= 222)  menuTab = MT_FILE;
-		else if (x < 154)   menuTab = MT_TOOL;
+		else if (x >= 238)  menuTab = MT_FILE;
+		else if (x >= 200)  menuTab = MT_BUILD;
+		else if (x < 144)   menuTab = MT_TOOL;
 	} else if (clSheet) {
 		clSheetInput(x, y);
 	} else if (y < CL_TOP + CL_ROWS * CL_STEP) {
@@ -271,10 +272,10 @@ static void clHeader(C2D_TextBuf buf)
 
 static void clDrawList(C2D_TextBuf buf)
 {
-	static const char *tab[3] = { "Ferramenta", "Camadas", "Arquivo" };
-	static const float tx[4] = { 78, 154, 222, 284 };
+	static const char *tab[4] = { "Ferramenta", "Camadas", "Criar", "Arquivo" };
+	static const float tx[5] = { 78, 144, 200, 238, 284 };
 	clHeader(buf);
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		menuButton(buf, tx[i], 3, tx[i + 1] - tx[i] - 2, 24, IC_NONE, tab[i], i == 1, false);
 
 	for (int r = 0; r < CL_ROWS && clScroll + r < doc.n; r++) {

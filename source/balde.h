@@ -32,6 +32,7 @@ static void bucketLeave(void)
 
 static void bucketEnter(void)
 {
+	buildLeave();
 	closeWindows();
 	leaveMove();
 	areaLeave();

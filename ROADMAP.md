@@ -746,6 +746,29 @@ máscara.
 
 ## Fase 5 — Construção: formas, guias, pen tool e texto
 
+**Feita em 8/12/2026.** Testada no PC (`make test`) e no emulador; falta o
+console. O texto abaixo é o plano. O que ficou diferente dele:
+
+- Caneta, texto e guias ficam numa aba nova do menu, **Criar**.
+- **5.1** — há um botão **Auto** para desligar; `R` também força linha em 45° e
+  triângulo equilátero. A elipse é ajustada por mínimos quadrados comum, não
+  por Fitzgibbon. Os 0,4 s são um chute: falta calibrar no console.
+- **5.2** — o espelho vivo vem ligado e acaba ao separar o grupo. Texto, balde
+  e a borracha vetorial não são espelhados.
+- **5.3** — o encaixe também vale para nó arrastado e para o centro de simetria,
+  e não mexe em elipse nem em arco.
+- **5.4** — liga e desliga por um botão na tela de baixo, no menu ou no ajuste
+  das guias, não pelo Select.
+- **5.5** — a caneta também funciona em camada raster. Não há lupa: o modo nós
+  não tem uma.
+- **5.6** — `pathFlags` não tinha bit livre: o preenchimento não-zero vai num
+  bloco novo do arquivo (`PFIL`), que versões antigas ignoram. As fontes são as
+  DejaVu (licença livre própria, não OFL). O texto sai sem contorno, tem até
+  100 letras e não se edita depois; abrir o menu ou trocar de ferramenta o
+  coloca.
+- Com zoom, uma camada de texto com mais de 80 contornos é mostrada pelo bitmap,
+  não redesenhada como curva.
+
 ### 5.1 QuickShape
 
 - Parar a caneta parada por ~400 ms no fim do traço (sem soltar) dispara o

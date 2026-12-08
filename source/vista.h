@@ -168,7 +168,8 @@ static bool curvesLayer(int i)
 {
 	return layer[i].kind == LK_VECTOR && layerSeen(i) && layer[i].opacity == 255 &&
 	       !layer[i].mask && !layer[i].blend && clipBase(i) < 0 && !translucent(i) &&
-	       !layerTextured(&layer[i]);
+	       !layerTextured(&layer[i]) &&
+	       !(layer[i].paths > 80 && layerStyled(&layer[i]));      // muito texto: o bitmap
 }
 
 // A vista ampliada. Fica vazia quando a comum ja serve (nenhuma camada de
@@ -288,8 +289,10 @@ static void vistaDrawCanvas(bool stroke)
 			continue;
 		}
 		const Layer *L = &layer[it[k].kind == VI_CURVES ? it[k].at : active];
-		for (int i = 0; i < L->paths; i++)
-			drawPathVector(&L->path[i], 0, 0, vx, vy, SCR_W / vz, SCR_H / vz, vz, z);
+		for (int i = 0, len; i < L->paths; i += len) {
+			len = runLen(L->path, L->paths, i);
+			drawRunVector(&L->path[i], len, 0, 0, vx, vy, SCR_W / vz, SCR_H / vz, vz, z);
+		}
 	}
 }
 

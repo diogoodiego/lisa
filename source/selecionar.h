@@ -36,6 +36,7 @@ static void areaCancelGesture(void)
 
 static void areaEnter(void)
 {
+	buildLeave();
 	closeWindows();
 	leaveMove();
 	bucketLeave();

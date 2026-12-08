@@ -9,7 +9,7 @@ static bool swallow;     // o toque ja consumido nao chega ao canvas
 
 static int curTool(void)
 {
-	if (areaMode || bucketMode) return -1; // selecao e balde nao sao abas
+	if (areaMode || bucketMode || buildMode) return -1; // nao sao abas
 	if (selMode || nodeMode) return TAB_MOVE;
 	return tool ? TAB_SHAPES : eraser ? TAB_ERASE : TAB_PEN;
 }
@@ -57,6 +57,7 @@ static void selDrop(void)
 
 static void setTool(int t)
 {
+	buildLeave();
 	bool back = fromShape && selMode && tool;
 	closeWindows();
 	areaLeave();                             // a selecao em si continua
@@ -86,6 +87,7 @@ static void setTool(int t)
 static void history(int dir)
 {
 	grabbed = GRAB_NONE;
+	if (penHistory(dir)) return;
 	undoFlush();
 	// uma mudanca nas camadas: a selecao nao sobrevive a elas
 	if (undoLayerLevel(dir < 0 ? undoPos - 1 : undoPos)) {
@@ -99,6 +101,7 @@ static void history(int dir)
 	            (selPath >= 0 && (layerShut(active) || L->path[selPath].locked));
 	if (nodeMode && selPath >= 0 && !lost) {
 		if (nodeIdx >= L->path[selPath].count) nodeIdx = L->path[selPath].count - 1;
+		mirrorFind(L, selPath, &liveMir);
 		editBaseBuild();
 	} else if (nodeMode) {
 		nodeMode = false; selMode = true; selPath = -1; nodeIdx = -1;
@@ -110,7 +113,7 @@ static void history(int dir)
 
 // ----------------------------------------------------------------- menu
 
-enum { MT_TOOL, MT_LAYERS, MT_FILE, MT_N };
+enum { MT_TOOL, MT_LAYERS, MT_BUILD, MT_FILE, MT_N };
 
 #define MN_X      8
 #define MN_Y      18        // acima disso e "fora": toque fecha
@@ -159,6 +162,8 @@ static void menuLabel(C2D_TextBuf buf, const char *s, float x, float y, u32 c)
 
 static void menuShow(void)
 {
+	// o texto em ajuste esta nos pixels; camadas e arquivo pedem o caminho pronto
+	if (buildMode == BM_TEXT || menuTab == MT_LAYERS || menuTab == MT_FILE) buildLeave();
 	closeWindows();
 	menuOpen = true;
 	menuSlide = 0;
@@ -212,6 +217,7 @@ static void menuToolTab(int x, int row)
 			brushRGB = hsv2rgb(colH, colS, colV);
 			eraser = false;                       // escolher cor e querer pintar
 		} else if (x >= 140) {                    // conta-gotas
+			buildLeave();
 			if (curTool() == TAB_MOVE) setTool(TAB_PEN);
 			areaLeave();
 			menuOpen = false;
@@ -231,6 +237,7 @@ static void menuToolTab(int x, int row)
 		} else if (x >= 200) {
 			shapeFilled = !shapeFilled;
 		} else if (x >= SL_X) {
+			buildLeave();
 			leaveMove();
 			areaLeave();
 			bucketLeave();
@@ -280,13 +287,16 @@ static bool menuInput(u32 kDown, u32 kHeld)
 	} else if (y < MN_TAB_Y) {
 		if (y >= MN_UNDO_Y) history(x < 160 ? -1 : 1);
 	} else if (y < MN_BODY_Y) {
-		int i = (x - 14) / 98;
+		int i = (x - 14) / 73;
 		menuTab = i < 0 ? 0 : i >= MT_N ? MT_N - 1 : i;
+		if (menuTab == MT_LAYERS || menuTab == MT_FILE) buildLeave();
 		if (menuTab == MT_LAYERS) clShow();
 	} else if (menuTab == MT_TOOL) {
 		int row = (y - MN_BODY_Y) / MN_ROW;
 		if (menuStab) menuStabTab(x, row);
 		else          menuToolTab(x, row);
+	} else if (menuTab == MT_BUILD) {
+		menuBuildTab(x, (y - MN_BODY_Y) / MN_ROW);
 	} else {
 		return menuFileTab(x, y);
 	}
@@ -360,17 +370,19 @@ static void menuDrawTool(C2D_TextBuf buf)
 
 static void menuDraw(C2D_TextBuf buf)
 {
-	static const char *tab[MT_N] = { "Ferramenta", "Camadas", "Arquivo" };
+	static const char *tab[MT_N] = { "Ferramenta", "Camadas", "Criar", "Arquivo" };
 	if (menuTab == MT_LAYERS) { layersDraw(buf); return; }
 	C2D_DrawRectSolid(0, 0, 0.945f, SCR_W, SCR_H, UI_SCRIM);
 	uiRound(MN_X, MN_Y, MN_W, MN_H, 12, UI_SURF, 0.955f);
 	menuButton(buf, 14, MN_UNDO_Y, 144, 28, IC_UNDO, "Desfazer", false, undoPos == 0);
 	menuButton(buf, 162, MN_UNDO_Y, 144, 28, IC_REDO, "Refazer", false, undoPos >= undoCount);
 	for (int i = 0; i < MT_N; i++)
-		menuButton(buf, 14 + i * 98, MN_TAB_Y, 96, 24, IC_NONE, tab[i], i == menuTab, false);
+		menuButton(buf, 14 + i * 73, MN_TAB_Y, 71, 24, IC_NONE, tab[i], i == menuTab, false);
 
 	if (menuTab == MT_TOOL) {
 		menuDrawTool(buf);
+	} else if (menuTab == MT_BUILD) {
+		menuDrawBuild(buf);
 	} else {
 		menuButton(buf, 14, 90, 144, 68, IC_CHECK, "Salvar projeto", false, false);
 		menuButton(buf, 162, 90, 144, 68, IC_COPY, "Exportar PNG", false, false);
@@ -427,7 +439,8 @@ static void nodeBarPress(int b)
 {
 	Path *p = &layer[active].path[selPath];
 	if (b == NB_BACK) { leaveNodes(); return; }
-	if (!undoPushNodes(selPath)) return;
+	if (!nodeUndoPush()) return;
+	p = &layer[active].path[selPath];
 	if (b == NB_SMOOTH) {
 		pathToggleSmooth(p, nodeIdx);
 	} else if (b == NB_INSERT) {               // no meio do trecho seguinte
@@ -440,7 +453,7 @@ static void nodeBarPress(int b)
 		p->closed = !p->closed;
 	}
 	if (nodeIdx >= 0) nodeCursorTo(p, nodeIdx);
-	editDirty = true;
+	nodeEdited();
 }
 
 static void barPress(int x)
@@ -463,6 +476,7 @@ static void barPress(int x)
 				if (!mark[i] || L->path[i].count <= 2) continue;
 				L->path[i].filled = fill;
 				if (fill) L->path[i].closed = true;
+				else L->path[i].style &= ~PS_NOLINE;      // sem os dois, sumiria
 			}
 			bakeLayer(active);
 		}
@@ -517,9 +531,10 @@ static void nodeWidthPad(int dx)
 	next = next < W_MIN ? W_MIN : next > W_MAX ? W_MAX : next;
 	if (next == now) return;
 	if (!padPushed) {                              // um passo por empurrao
-		if (!undoPushNodes(selPath)) return;
+		if (!nodeUndoPush()) return;
+		p = &layer[active].path[selPath];
 		padPushed = true;
 	}
 	nodeSetWidth(p, nodeIdx, next);
-	editDirty = true;
+	nodeEdited();
 }

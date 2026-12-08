@@ -36,7 +36,32 @@ typedef struct {
 	u8    group;     // 0 = solto; mesmo numero = mesmo grupo, sempre vizinhos
 	bool  locked;    // bloqueado: o toque no canvas passa por ele
 	u8    brush;     // 0 = o simples; senao, um da tabela do documento
+	u8    style;     // PS_*: como preencher
+	u16   mirror;    // espelho ao vivo: modo, copias e qual (MIRROR); 0 = nao
 } Path;
+
+#define PS_NONZERO 1     // preenche pela regra da volta nao nula (texto)
+#define PS_JOINED  2     // contorno da mesma figura do caminho anterior
+#define PS_NOLINE  4     // sem contorno, preenchimento de borda suave
+
+#define MIRROR(mode, n, k) ((u16)((mode) | ((n) << 3) | ((k) << 7)))
+#define MIRROR_MODE(m) ((m) & 7)
+#define MIRROR_N(m)    (((m) >> 3) & 15)
+#define MIRROR_K(m)    (((m) >> 7) & 15)
+
+// Uma figura e um caminho mais os contornos presos a ele, sempre vizinhos.
+static int runHead(const Path *list, int i)
+{
+	while (i > 0 && (list[i].style & PS_JOINED)) i--;
+	return i;
+}
+
+static int runLen(const Path *list, int n, int i)
+{
+	int k = 1;
+	while (i + k < n && (list[i + k].style & PS_JOINED)) k++;
+	return k;
+}
 
 // ------------------------------------------------- espessura por no
 //
@@ -213,6 +238,8 @@ static bool pathFit(Path *p, const float *x, const float *y, int n,
 	p->group = 0;
 	p->locked = false;
 	p->brush = 0;
+	p->style = 0;
+	p->mirror = 0;
 	return true;
 }
 
@@ -334,6 +361,68 @@ static void pathFillPixels(const Path *p, u32 *px, int w, int h, int stride, u32
 	}
 }
 
+// ------------------------------------------- figura de varios contornos
+
+#define RUN_MAX 64
+
+static int polyEnd[RUN_MAX];     // onde cada contorno achatado acaba
+
+// Achata os `len` contornos de uma figura, um atras do outro.
+static int runFlatten(const Path *p, int len)
+{
+	int m = 0, nc = 0;
+	for (int c = 0; c < len && nc < RUN_MAX; c++) {
+		const Path *q = &p[c];
+		if (q->count < 2) continue;
+		for (int s = 0; s < q->count; s++) {          // preencher fecha sempre
+			const Node *a = &q->n[s], *b = &q->n[(s + 1) % q->count];
+			int st = bezierSteps(a, b);
+			if (s + 1 == q->count && !q->closed) st = 1;
+			for (int k = 0; k < st && m < POLY_MAX; k++, m++)
+				bezierPoint(a, b, (float)k / st, &polyX[m], &polyY[m]);
+		}
+		polyEnd[nc++] = m;
+	}
+	return nc;
+}
+
+// Os trechos de dentro na linha y: xs[0]..xs[1], xs[2]..xs[3] e assim por
+// diante. Devolve quantas bordas.
+static int runSpans(int nc, float y, float *xs, int max, bool nonzero)
+{
+	float cx[128];
+	s8    cd[128];
+	int   n = 0, from = 0;
+	for (int c = 0; c < nc; from = polyEnd[c++]) {
+		for (int i = from, j = polyEnd[c] - 1; i < polyEnd[c]; j = i++) {
+			if ((polyY[i] <= y) == (polyY[j] <= y)) continue;
+			float x = polyX[j] + (y - polyY[j]) * (polyX[i] - polyX[j]) / (polyY[i] - polyY[j]);
+			if (n >= 128) break;
+			int k = n++;
+			while (k > 0 && cx[k - 1] > x) { cx[k] = cx[k - 1]; cd[k] = cd[k - 1]; k--; }
+			cx[k] = x;
+			cd[k] = polyY[i] > y ? 1 : -1;
+		}
+	}
+	int out = 0, wind = 0;
+	for (int k = 0; k < n && out < max; k++) {
+		bool was = nonzero ? wind != 0 : wind & 1;
+		wind += nonzero ? cd[k] : 1;
+		bool is = nonzero ? wind != 0 : wind & 1;
+		if (was != is) xs[out++] = cx[k];
+	}
+	return out & ~1;
+}
+
+static bool runInside(const Path *p, int len, float x, float y)
+{
+	float xs[64];
+	int n = runSpans(runFlatten(p, len), y, xs, 64, p->style & PS_NONZERO);
+	for (int i = 0; i + 1 < n; i += 2)
+		if (x >= xs[i] && x <= xs[i + 1]) return true;
+	return false;
+}
+
 static bool pathInside(const Path *p, float x, float y)
 {
 	float xs[64];
@@ -440,13 +529,24 @@ static int pathPick(const Path *list, int n, float px, float py, float slack)
 		float tol = pathMaxWidth(&list[i]) * 0.5f + slack;
 		float x0, y0, x1, y1;
 		pathBBox(&list[i], &x0, &y0, &x1, &y1);
+		// a primeira de uma figura responde por ela toda: a caixa e a de todos
+		int len = list[i].style & PS_JOINED ? 1 : runLen(list, n, i);
+		for (int c = 1; c < len; c++) {
+			float a0, b0, a1, b1;
+			pathBBox(&list[i + c], &a0, &b0, &a1, &b1);
+			x0 = fminf(x0, a0); y0 = fminf(y0, b0);
+			x1 = fmaxf(x1, a1); y1 = fmaxf(y1, b1);
+		}
 		if (px < x0 - tol || px > x1 + tol || py < y0 - tol || py > y1 + tol)
 			continue;
 		float d = pathVariable(&list[i]) ? pathHit2(&list[i], px, py, slack)
 		                                 : pathDist2(&list[i], px, py);
 		// dentro do preenchimento tambem acerta, perdendo para um contorno perto
-		if (d > tol * tol && list[i].filled && list[i].closed && pathInside(&list[i], px, py))
-			d = tol * tol;
+		// um furo nao se acerta sozinho: quem responde e a figura inteira
+		if (d > tol * tol && list[i].filled && list[i].closed && !(list[i].style & PS_JOINED)) {
+			if (len > 1 || list[i].style ? runInside(&list[i], len, px, py) : pathInside(&list[i], px, py))
+				d = tol * tol;
+		}
 		if (d <= tol * tol && d < best) { best = d; hit = i; }
 	}
 	return hit;      // empate fica com o mais recente, que esta mais acima
@@ -684,6 +784,8 @@ static bool shapeBuild(Path *p, int kind, float x0, float y0, float x1, float y1
 	p->group = 0;
 	p->locked = false;
 	p->brush = 0;
+	p->style = 0;
+	p->mirror = 0;
 	return true;
 }
 
@@ -700,6 +802,66 @@ static void shapeLock(int kind, float x0, float y0, float *x1, float *y1)
 		*x1 = x0 + (dx < 0 ? -s : s);
 		*y1 = y0 + (dy < 0 ? -s : s);
 	}
+}
+
+// ------------------------------------------------------------ afim
+//
+// x' = a x + b y + e,  y' = c x + d y + f
+
+typedef struct { float a, b, c, d, e, f; } Aff;
+
+static Aff affIdentity(void) { return (Aff){ 1, 0, 0, 1, 0, 0 }; }
+
+// primeiro `first`, depois `then`
+static Aff affMul(Aff then, Aff first)
+{
+	return (Aff){
+		then.a * first.a + then.b * first.c, then.a * first.b + then.b * first.d,
+		then.c * first.a + then.d * first.c, then.c * first.b + then.d * first.d,
+		then.a * first.e + then.b * first.f + then.e, then.c * first.e + then.d * first.f + then.f,
+	};
+}
+
+static Aff affInv(Aff m)
+{
+	float det = m.a * m.d - m.b * m.c;
+	if (fabsf(det) < 1e-6f) return affIdentity();
+	Aff r = { m.d / det, -m.b / det, -m.c / det, m.a / det, 0, 0 };
+	r.e = -(r.a * m.e + r.b * m.f);
+	r.f = -(r.c * m.e + r.d * m.f);
+	return r;
+}
+
+static void affPoint(const Aff *m, float x, float y, float *ox, float *oy)
+{
+	*ox = m->a * x + m->b * y + m->e;
+	*oy = m->c * x + m->d * y + m->f;
+}
+
+// `dst` recebe os nos de `src` levados por `m` (em px). dst->n deve ter
+// src->count lugares; pode ser o proprio src.
+static void nodesMap(Node *dst, const Node *src, int count, const Aff *m)
+{
+	for (int i = 0; i < count; i++) {
+		Node s = src[i];
+		float x, y;
+		affPoint(m, (float)s.x / SUB, (float)s.y / SUB, &x, &y);
+		dst[i] = s;
+		dst[i].x  = clamp16(x * SUB);                      dst[i].y  = clamp16(y * SUB);
+		dst[i].ix = clamp16(m->a * s.ix + m->b * s.iy);    dst[i].iy = clamp16(m->c * s.ix + m->d * s.iy);
+		dst[i].ox = clamp16(m->a * s.ox + m->b * s.oy);    dst[i].oy = clamp16(m->c * s.ox + m->d * s.oy);
+	}
+}
+
+// Uma copia de `src` levada por `m`, com nos proprios.
+static bool pathMapped(Path *dst, const Path *src, const Aff *m)
+{
+	Node *n = (Node *)malloc(sizeof(Node) * src->count);
+	if (!n) return false;
+	nodesMap(n, src->n, src->count, m);
+	*dst = *src;
+	dst->n = n;
+	return true;
 }
 
 // Escala os nos em torno da ancora (em px).

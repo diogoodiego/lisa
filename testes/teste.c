@@ -75,6 +75,8 @@ static u32 docHash(void)
 			h = hashBytes(h, f, 2);
 			h = hashBytes(h, &p->rgba, 4);
 			h = hashBytes(h, &p->count, 2);
+			h = hashBytes(h, &p->style, 1);
+			h = hashBytes(h, &p->mirror, 2);
 			for (int j = 0; j < p->count; j++) {
 				const Node *n = &p->n[j];
 				s16 v[6] = { n->x, n->y, n->ix, n->iy, n->ox, n->oy };
@@ -1117,6 +1119,7 @@ static void testLiquify(void)
 }
 
 #include "teste-pincel.h"
+#include "teste-construcao.h"
 
 int main(void)
 {
@@ -1145,6 +1148,7 @@ int main(void)
 	testFloat();
 	testLiquify();
 	testPincel();
+	testConstrucao();
 	testLimits();
 
 	// solta tudo, para o LeakSanitizer valer

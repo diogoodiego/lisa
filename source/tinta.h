@@ -13,6 +13,7 @@
 #include "compor.h"
 #include "cor.h"
 #include "pinceis.h"
+#include "guias.h"
 
 #ifndef RGBA8
 #define RGBA8(r, g, b, a) \
@@ -41,10 +42,20 @@ static const BrushTex *curTip, *curGrain;
 static u8    maskBuf[ROT_N][MASK_DIM * MASK_DIM];
 static float maskRad[ROT_N];         // raio montado em cada um; 0 = nenhum
 static u8    maskHalf[ROT_N];
+static float maskDeg[ROT_N];
 static int   maskSlot, stampR;       // a mascara da vez e a meia largura dela
 
 static u32 stampRGB;                 // cor e forca da estampa da vez
 static int stampA;
+
+// A simetria do que se esta pintando: cada estampa sai tambem em paintSym[k].
+// Assar a camada vetorial acontece com ela desligada (as copias sao caminhos).
+static Aff paintSym[SYM_MAX];
+static int paintSymN = 1;
+static int symCopy;                  // a copia da vez
+
+static float carrySym[SYM_MAX][4];   // o que cada copia de borrar leva
+static bool  carrySymOn[SYM_MAX];
 
 static float residual;               // sobra de espacamento entre segmentos
 static float strokeDist, strokeTotal = -1;   // percorrido; total, se sabido
@@ -123,10 +134,13 @@ static void maskSelect(float r, float deg)
 		slot = (int)lrintf(deg * ROT_N / 360.0f) % ROT_N;
 		if (slot < 0) slot += ROT_N;
 		deg = slot * 360.0f / ROT_N;
+	} else if (!round && symCopy) {
+		slot = symCopy % ROT_N;          // a ponta fixa, espelhada ou girada
 	} else {
 		deg = paintBrush->angle;
 	}
-	if (maskRad[slot] != r) {
+	if (maskRad[slot] != r || maskDeg[slot] != deg) {
+		maskDeg[slot] = deg;
 		int c = (int)ceilf(round ? r : r * 1.4143f);
 		if (c > TIP_R) c = TIP_R;
 		maskBuild(maskBuf[slot], c, r, deg * 0.01745329f);
@@ -396,16 +410,40 @@ static void strokeStamp(float x, float y, float r, float speed, bool floorPos)
 	float deg = b->angle;
 	if (b->rot == BR_FOLLOW)      deg += atan2f(dirY, dirX) * 57.29578f;
 	else if (b->rot == BR_RANDOM) deg += rnd01() * 360;
-	maskSelect(r, deg);
 
 	stampRGB = b->hueJitter || b->valJitter ? jitterColor(brushRGB) : brushRGB;
 	int a = (b->buildUp ? 255 : opacity) * b->flow / 100;
 	if (speed >= 0 && b->speedOpacity) a = (int)(a * speedOpacityFactor(b, speed) + 0.5f);
 	stampA = a;
 
-	int cx = floorPos ? (int)x : (int)(x + 0.5f), cy = floorPos ? (int)y : (int)(y + 0.5f);
-	if (smudging) smudgeStamp(cx, cy);
-	else          stampBlit(cx, cy);
+	for (int k = 0; k < paintSymN; k++) {
+		float px = x, py = y, d = deg;
+		if (k) {
+			// o espelho e entre centros de pixel, para as metades baterem
+			const Aff *m = &paintSym[k];
+			affPoint(m, x + 0.5f, y + 0.5f, &px, &py);
+			px -= 0.5f; py -= 0.5f;
+			float c = cosf(deg * 0.01745329f), s = sinf(deg * 0.01745329f);
+			d = atan2f(m->c * c + m->d * s, m->a * c + m->b * s) * 57.29578f;
+		}
+		symCopy = k;
+		maskSelect(r, d);
+		// a primeira arredonda como sempre (para zero), para nada antigo mudar
+		int cx = k ? (int)floorf(px + 0.5f) : floorPos ? (int)px : (int)(px + 0.5f);
+		int cy = k ? (int)floorf(py + 0.5f) : floorPos ? (int)py : (int)(py + 0.5f);
+		if (!smudging) {
+			stampBlit(cx, cy);
+		} else if (paintSymN < 2) {
+			smudgeStamp(cx, cy);
+		} else {
+			memcpy(carry, carrySym[k], sizeof carry);
+			carryOn = carrySymOn[k];
+			smudgeStamp(cx, cy);
+			memcpy(carrySym[k], carry, sizeof carry);
+			carrySymOn[k] = carryOn;
+		}
+	}
+	symCopy = 0;
 }
 
 // Estampas ao longo de um segmento. Com `variable`, a espessura vai de wa a wb
@@ -493,6 +531,7 @@ static void strokeReset(float x, float y)
 	// a mesma partida da o mesmo sorteio: o caminho reassa sempre igual
 	strokeRng = ((u32)(s32)(x * 8) * 73856093u ^ (u32)(s32)(y * 8) * 19349663u) | 1;
 	carryOn = false;
+	memset(carrySymOn, 0, sizeof carrySymOn);
 	boxX0 = boxY0 = boxX1 = boxY1 = 0;
 }
 
@@ -517,7 +556,7 @@ static void strokeOpen(float x, float y, float k)
 	smudging = b->mix && !eraser && !paintMask;
 	strokeReset(x, y);
 	stroking = false;
-	if (!smudging && (opacity < 255 || paintSel || !brushIsPlain(b) || b->speedOpacity))
+	if (!smudging && (opacity < 255 || paintSel || !brushIsPlain(b) || b->speedOpacity || paintSymN > 1))
 		strokeBegin();
 	trailN = 0;
 	trailLost = false;
@@ -583,8 +622,65 @@ static float pathLength(const Path *p)
 	return len;
 }
 
+// A cobertura de uma figura de varios contornos em `mark`: com `soft`, de 0 a
+// 255 com a borda suave; senao, 255 nos pixels de dentro.
+#define COVER_W 1024
+static void runCover(const Path *p, int len, u32 *mark, bool soft)
+{
+	int nc = runFlatten(p, len), w = CANVAS_W < COVER_W ? CANVAS_W : COVER_W;
+	if (!nc) return;
+	float lo = polyY[0], hi = polyY[0];
+	for (int i = 1; i < polyEnd[nc - 1]; i++) { lo = fminf(lo, polyY[i]); hi = fmaxf(hi, polyY[i]); }
+	int y0 = lo > 0 ? (int)lo : 0, y1 = hi < CANVAS_H - 1 ? (int)hi + 1 : CANVAS_H;
+	static u16 row[COVER_W];
+	int subs = soft ? 4 : 1;
+	for (int y = y0; y < y1; y++) {
+		memset(row, 0, sizeof(u16) * w);
+		for (int s = 0; s < subs; s++) {
+			float xs[64];
+			int n = runSpans(nc, y + (s + 0.5f) / subs, xs, 64, p->style & PS_NONZERO);
+			for (int i = 0; i + 1 < n; i += 2) {
+				float a = fmaxf(xs[i], 0), b = fminf(xs[i + 1], w);
+				if (!soft) {
+					for (int x = (int)ceilf(a - 0.5f); x < (int)ceilf(b - 0.5f); x++) row[x] = 255;
+					continue;
+				}
+				for (int x = (int)a; x < b; x++)
+					row[x] += (u16)((fminf(b, x + 1) - fmaxf(a, x)) * 64 + 0.5f);
+			}
+		}
+		u32 *out = mark + (size_t)y * CANVAS_W;
+		for (int x = 0; x < w; x++) {
+			u32 c = row[x] > 255 ? 255 : row[x];
+			if (c > out[x]) out[x] = c;
+		}
+	}
+}
+
+// O preenchimento de uma figura (com as copias da simetria) em bakeMark.
+static void bakeFill(const Path *p, int len)
+{
+	memset(bakeMark, 0, (size_t)CANVAS_W * CANVAS_H * 4);
+	static Path copy[RUN_MAX];
+	if (len > RUN_MAX) len = RUN_MAX;
+	for (int k = 0; k < paintSymN; k++) {
+		const Path *q = p;
+		int made = 0;
+		if (k) {
+			while (made < len && pathMapped(&copy[made], &p[made], &paintSym[k])) made++;
+			q = copy;
+		}
+		int n = k ? made : len;
+		if (n && (p->style & PS_NOLINE))   runCover(q, n, bakeMark, true);
+		else if (n > 1 || (n && p->style)) runCover(q, n, bakeMark, false);
+		else if (n)                        pathFillPixels(q, bakeMark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
+		while (made) pathFree(&copy[--made]);
+	}
+}
+
 // `m` nulo assa nos pixels da camada; senao, esconde aquele trecho da mascara.
-static void bakePathWith(int li, const Path *p, u8 *m, const Brush *b)
+// `p` e o primeiro de `len` contornos de uma figura.
+static void bakeRunWith(int li, const Path *p, int len, u8 *m, const Brush *b)
 {
 	if (p->count < 2) return;
 
@@ -617,31 +713,40 @@ static void bakePathWith(int li, const Path *p, u8 *m, const Brush *b)
 	stroking = false;
 	// contorno e preenchimento contam uma vez; com selecao, a borda suave dela
 	// tambem nao pode somar
-	if (opacity < 255 || paintSel || !brushIsPlain(b)) strokeBegin();
+	if (opacity < 255 || paintSel || !brushIsPlain(b) || paintSymN > 1) strokeBegin();
 	if (p->closed && p->filled) {
 		stampRGB = brushRGB;
-		memset(bakeMark, 0, (size_t)CANVAS_W * CANVAS_H * 4);
-		pathFillPixels(p, bakeMark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
+		bakeFill(p, len);
+		bool soft = p->style & PS_NOLINE;
 		for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
-			if (bakeMark[i]) plot(i % CANVAS_W, i / CANVAS_W, opacity);
+			if (bakeMark[i])
+				plot(i % CANVAS_W, i / CANVAS_W, soft ? opacity * bakeMark[i] / 255 : opacity);
 	}
 
-	bool  taper = pathVariable(p);
-	float r0 = taper ? taperRadius(nodeWidth(p, 0)) : (float)brushR;
-	strokeStamp(ax, ay, strokeRadius(r0, 0, -1), -1, false);
-	for (int s = 0; s < pathSegs(p); s++) {
-		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
-		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
-		int st = bezierSteps(na, nb);
-		for (int k = 1; k <= st; k++) {
-			float bx, by;
-			bezierPoint(na, nb, (float)k / st, &bx, &by);
-			if (taper)
-				segmentTaper(ax, ay, bx, by, wa + (wb - wa) * (k - 1) / st,
-				             wa + (wb - wa) * k / st);
-			else
-				segment(ax, ay, bx, by);
-			ax = bx; ay = by;
+	for (int c = 0; c < len && !(p->style & PS_NOLINE); c++) {
+		const Path *q = &p[c];
+		if (q->count < 2) continue;
+		if (c) {
+			bezierPoint(&q->n[0], &q->n[1], 0.0f, &ax, &ay);
+			strokeReset(ax, ay);
+		}
+		bool  taper = pathVariable(q);
+		float r0 = taper ? taperRadius(nodeWidth(q, 0)) : (float)brushR;
+		strokeStamp(ax, ay, strokeRadius(r0, 0, -1), -1, false);
+		for (int s = 0; s < pathSegs(q); s++) {
+			const Node *na = &q->n[s], *nb = &q->n[(s + 1) % q->count];
+			float wa = nodeWidth(q, s), wb = nodeWidth(q, (s + 1) % q->count);
+			int st = bezierSteps(na, nb);
+			for (int k = 1; k <= st; k++) {
+				float bx, by;
+				bezierPoint(na, nb, (float)k / st, &bx, &by);
+				if (taper)
+					segmentTaper(ax, ay, bx, by, wa + (wb - wa) * (k - 1) / st,
+					             wa + (wb - wa) * k / st);
+				else
+					segment(ax, ay, bx, by);
+				ax = bx; ay = by;
+			}
 		}
 	}
 	if (stroking && b->wetEdge && !m) wetEdge();
@@ -654,9 +759,19 @@ static void bakePathWith(int li, const Path *p, u8 *m, const Brush *b)
 	buildMask(brushR);
 }
 
-static void bakePath(int li, const Path *p, u8 *m)
+static void bakePathWith(int li, const Path *p, u8 *m, const Brush *b)
+{
+	bakeRunWith(li, p, 1, m, b);
+}
+
+static inline void bakePath(int li, const Path *p, u8 *m)
 {
 	bakePathWith(li, p, m, pathBrush(p));
+}
+
+static void bakeRun(int li, const Path *p, int len, u8 *m)
+{
+	bakeRunWith(li, p, len, m, pathBrush(p));
 }
 
 // --------------------------------------------------- pintar fora do canvas

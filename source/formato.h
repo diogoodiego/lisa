@@ -15,12 +15,15 @@
 //   "BRSH" u8 pinceis; cada um: u16 tamanho e o texto chave=valor
 //          (depois do DOC, so se algum caminho nao usa o simples)
 //   "PBRS" u16 caminhos, um byte por caminho do ultimo PATH: 0 e o simples
+//   "PFIL" u16 caminhos; cada um: u8 estilo, u16 espelho (so se houver)
+//   "GUID" as guias do desenho (depois do DOC, so se houver alguma)
 //
 // v1 (so leitura): as camadas em sequencia, sem blocos, e no fim o que versoes
 // antigas ignoravam (bloqueio, ocultas, espessura por no).
 
 #pragma once
 #include "doc.h"
+#include "guias.h"
 
 #define NODE_BYTES 13
 
@@ -57,6 +60,8 @@ static bool getPath(const u8 *head, const u8 **p, const u8 *end, Path *out)
 	out->n = nd; out->count = nc;
 	out->width = wd ? wd : 1;
 	out->rgba = g_u32(head + 3);
+	out->brush = out->style = 0;
+	out->mirror = 0;
 	pathSetFlags(out, head[7]);
 	return true;
 }
@@ -92,6 +97,49 @@ static bool layerBrushed(const Layer *L)
 	return false;
 }
 
+static bool layerStyled(const Layer *L)
+{
+	for (int k = 0; k < L->paths; k++)
+		if (L->path[k].style || L->path[k].mirror) return true;
+	return false;
+}
+
+#define GUID_BYTES (10 + 2 * (2 + 2 * PERSP_MAX))
+
+static void putGuides(u8 *p, const Guides *g)
+{
+	const u8 head[10] = { 1, g->sym, g->sectors, g->live, g->grid, g->spacing,
+	                      g->snap, g->persp, g->assist, g->laid };
+	memcpy(p, head, sizeof head);
+	p += sizeof head;
+	p_u16(p, (u16)clamp16(g->cx * 4)); p_u16(p + 2, (u16)clamp16(g->cy * 4));
+	for (int i = 0; i < PERSP_MAX; i++) {
+		p_u16(p + 4 + i * 4, (u16)clamp16(g->vx[i] * 4));
+		p_u16(p + 6 + i * 4, (u16)clamp16(g->vy[i] * 4));
+	}
+}
+
+// O que vier fora de faixa fica no padrao: guia ruim nao impede abrir.
+static void getGuides(const u8 *p, size_t len, Guides *g)
+{
+	if (len < GUID_BYTES || p[0] != 1) return;
+	if (p[1] < SYM_N) g->sym = p[1];
+	if (p[2] >= 2 && p[2] <= SYM_MAX) g->sectors = p[2];
+	g->live = p[3] != 0;
+	if (p[4] < GRID_N) g->grid = p[4];
+	if (p[5] >= GRID_MIN && p[5] <= GRID_MAX) g->spacing = p[5];
+	g->snap = p[6] != 0;
+	if (p[7] <= PERSP_MAX) g->persp = p[7];
+	g->assist = p[8] != 0;
+	if (p[9] <= PERSP_MAX) g->laid = p[9];
+	p += 10;
+	g->cx = (s16)g_u16(p) / 4.0f; g->cy = (s16)g_u16(p + 2) / 4.0f;
+	for (int i = 0; i < PERSP_MAX; i++) {
+		g->vx[i] = (s16)g_u16(p + 4 + i * 4) / 4.0f;
+		g->vy[i] = (s16)g_u16(p + 6 + i * 4) / 4.0f;
+	}
+}
+
 // O documento aberto em v2 (malloc), com `act` como camada ativa.
 static u8 *docSerialize(int act, size_t *lenOut)
 {
@@ -112,9 +160,11 @@ static u8 *docSerialize(int act, size_t *lenOut)
 	size_t brshLen = 1;
 	for (int i = 0; i < nUsed; i++) brshLen += 2 + brushFormat(&docBrush[used[i]], text, sizeof text);
 	if (nUsed) len += 8 + brshLen;
+	if (guidesAny(&guides)) len += 8 + GUID_BYTES;
 
 	for (int i = 0; i < doc.n; i++) {
 		if (layer[i].kind == LK_VECTOR && layerBrushed(&layer[i])) len += 8 + 2 + layer[i].paths;
+		if (layer[i].kind == LK_VECTOR && layerStyled(&layer[i])) len += 8 + 2 + 3 * layer[i].paths;
 		len += 8 + 5 + strlen(layer[i].name);
 		len += 8 + (layer[i].kind == LK_VECTOR ? pathsBytes(&layer[i]) : pix);
 		if (layer[i].mask) len += 8 + pix / 4;
@@ -128,6 +178,12 @@ static u8 *docSerialize(int act, size_t *lenOut)
 	p_u16(p, CANVAS_W); p_u16(p + 2, CANVAS_H);
 	p[4] = doc.n; p[5] = act;
 	p += 6;
+
+	if (guidesAny(&guides)) {
+		putTag(&p, "GUID", GUID_BYTES);
+		putGuides(p, &guides);
+		p += GUID_BYTES;
+	}
 
 	if (nUsed) {
 		putTag(&p, "BRSH", brshLen);
@@ -183,6 +239,14 @@ static u8 *docSerialize(int act, size_t *lenOut)
 			for (int k = 0; k < L->paths; k++)
 				*p++ = pathBrush(&L->path[k]) == &BRUSH_PLAIN ? 0 : remap[L->path[k].brush];
 		}
+		if (layerStyled(L)) {
+			putTag(&p, "PFIL", 2 + 3 * L->paths);
+			p_u16(p, L->paths); p += 2;
+			for (int k = 0; k < L->paths; k++, p += 3) {
+				p[0] = L->path[k].style;
+				p_u16(p + 1, L->path[k].mirror);
+			}
+		}
 	}
 	*lenOut = len;
 	return raw;
@@ -223,7 +287,7 @@ static bool getBrushes(const u8 *p, const u8 *end, Brush *table, int *n)
 }
 
 static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int *act,
-                    Brush *table, int *brushes)
+                    Brush *table, int *brushes, Guides *gd)
 {
 	size_t pix = (size_t)h->w * h->h * 4;
 	int  n = 0;
@@ -253,6 +317,15 @@ static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int
 			memcpy(nl[n].name, d + 5, d[4]);
 			filled = false;
 			n++;
+		} else if (!memcmp(tag, "GUID", 4)) {
+			getGuides(d, len, gd);
+		} else if (!memcmp(tag, "PFIL", 4)) {
+			if (!n || !filled || nl[n - 1].kind != LK_VECTOR || len < 2 ||
+			    g_u16(d) != nl[n - 1].paths || len < 2u + 3u * nl[n - 1].paths) return false;
+			for (int k = 0; k < nl[n - 1].paths; k++) {
+				nl[n - 1].path[k].style  = d[2 + 3 * k] & (PS_NONZERO | PS_JOINED | PS_NOLINE);
+				nl[n - 1].path[k].mirror = g_u16(d + 3 + 3 * k);
+			}
 		} else if (!memcmp(tag, "BRSH", 4)) {
 			if (n || *brushes || !getBrushes(d, d + len, table, brushes)) return false;
 		} else if (!memcmp(tag, "PBRS", 4)) {
@@ -330,12 +403,15 @@ static bool docParse(const u8 *raw, size_t len, const ProjHdr *h)
 	int  act = h->active;
 	static Brush table[DOC_BRUSHES];
 	int  brushes = 0;
+	Guides gd;
+	guidesReset(&gd, h->w, h->h);
 	bool ok = h->ver == 1 ? parseV1(raw, raw + len, h, nl)
-	                      : parseV2(raw, raw + len, h, nl, &act, table, &brushes);
+	                      : parseV2(raw, raw + len, h, nl, &act, table, &brushes, &gd);
 	ok = ok && docInstall(nl, h->w, h->h, h->n, act);
 	if (ok) {
 		memcpy(docBrush, table, brushes * sizeof(Brush));
 		docBrushN = brushes;
+		guides = gd;
 	}
 	if (!ok) {
 		for (int i = 0; i < LAYER_MAX; i++) layerFree(&nl[i]);

@@ -51,8 +51,10 @@ static void filesScan(void)
 // Zera o editor: camadas, historico, modos e vista.
 static void docReset(void)
 {
+	buildDiscard();
 	docFresh(DOC_W, DOC_H, DOC_LAYERS);       // se faltar memoria, fica o atual
 	undoClear();
+	guidesReset(&guides, CANVAS_W, CANVAS_H);
 	selMode = nodeMode = drag = rot = picker = eraser = dropper = stroking = shapeWin = false;
 	areaLeave();
 	bucketLeave();

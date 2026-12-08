@@ -187,12 +187,17 @@ static void elemThumb(const Layer *L, int first, float x, float y)
 	float sc = fminf(fminf(30.0f / w, 24.0f / h), 1.0f);
 	float rw = 30 / sc, rh = 24 / sc;
 	C2D_DrawRectSolid(x, y, 0.3f, 34, 28, UI_WHITE);
-	for (int i = a; i < e && i < a + EL_THUMB_MAX; i++) {
+	for (int i = a, len; i < e && i < a + EL_THUMB_MAX; i += len) {
+		len = runLen(L->path, L->paths, i);
+		float rx = (b[0] + b[2]) / 2 - rw / 2, ry = (b[1] + b[3]) / 2 - rh / 2;
+		if (len > 1 || L->path[i].style) {
+			drawRunVector(&L->path[i], len, x + 2, y + 2, rx, ry, rw, rh, sc, 0.4f);
+			continue;
+		}
 		Path p = L->path[i];                     // mesma forma, traco visivel
 		float min = 1.8f / sc;
 		if (p.width < min) p.width = min > 255 ? 255 : (u8)min;
-		drawPathVector(&p, x + 2, y + 2, (b[0] + b[2]) / 2 - rw / 2, (b[1] + b[3]) / 2 - rh / 2,
-		               rw, rh, sc, 0.4f);
+		drawPathVector(&p, x + 2, y + 2, rx, ry, rw, rh, sc, 0.4f);
 	}
 }
 

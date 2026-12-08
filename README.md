@@ -40,6 +40,11 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 - Time-lapse de cada desenho
 - Imagem de referência carregada do cartão
 - Retângulo, elipse e linha por arrasto, com alças para redimensionar
+- Forma automática: segurar a caneta no fim do traço o transforma em linha,
+  elipse, polígono ou arco
+- Simetria (vertical, horizontal, quadrantes e radial), grade quadrada ou
+  isométrica e perspectiva de até três pontos de fuga com traço assistido
+- Caneta de nós (Bézier) e texto com fontes TrueType
 - Preenchimento de caminhos e exportação SVG (só as camadas vetoriais)
 - Exportar PNG, salvar projeto com autosave e gravação atômica
 
@@ -87,8 +92,9 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 ## Testar
 
 Os módulos sem tela (documento, formato de arquivo, desfazer, operações de
-camada, composição, seleção, transformação, motor de pincel, balde e limites de
-memória) têm testes que rodam no PC, com AddressSanitizer:
+camada, composição, seleção, transformação, motor de pincel, balde, guias,
+forma automática, texto e limites de memória) têm testes que rodam no PC, com
+AddressSanitizer:
 
 ```powershell
 docker run --rm -v "${PWD}:/3dsilu" -w /3dsilu devkitpro/devkitarm make test
@@ -170,6 +176,9 @@ A caneta faz o trabalho; os botões só trocam de ferramenta e abrem o menu.
 | Circle Pad ↑/↓ | zoom, de 1× a 8× |
 | Circle Pad ←/→ | espessura do nó escolhido (só na edição de nós) |
 
+Na **Caneta**, no **Texto** e no ajuste das guias, `B` não troca para a
+Borracha: conclui o caminho, cancela o texto ou fecha o ajuste.
+
 O D-pad só age numa transformação (ver [Seleção](#seleção)); Select, ZL, ZR e
 Start não fazem nada no editor. Apertar o botão da ferramenta que já está ativa
 não muda nada.
@@ -180,13 +189,14 @@ ampliada, e as quatro ferramentas com seus botões.
 ### Menu (L)
 
 Fica aberto até `L` de novo ou um toque fora dele. `Y`/`X`/`B`/`A` fecham e
-trocam de ferramenta. **Desfazer** e **Refazer** ficam no alto das três abas e
+trocam de ferramenta. **Desfazer** e **Refazer** ficam no alto das quatro abas e
 não fecham o menu; é o único lugar onde eles estão.
 
 | Aba | O que tem |
 |---|---|
 | Ferramenta | **Pincel** e **Balde**, tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma, contorno/preenchida e **Seleção** |
 | Camadas | a lista de camadas, na tela de baixo inteira (ver [Camadas](#camadas)) |
+| Criar | **Caneta**, **Texto**, forma automática (**Auto**), simetria, grade, perspectiva e ajuste das guias |
 | Arquivo | salvar projeto, exportar PNG, exportar SVG, voltar ao início |
 
 **Suavização:** não, leve (padrão), média ou forte. Quanto mais forte, mais o
@@ -347,6 +357,70 @@ Em camada vetorial a forma fica selecionada, no Mover; `A` volta direto a
 desenhar a mesma forma. Para trocar de forma, use a aba **Ferramenta** do menu.
 Em camada raster ela vira pixels.
 
+### Forma automática
+
+Com o **Pincel**, pare a caneta no fim do traço sem tirá-la da tela: depois de
+0,4 s o rabisco vira linha, círculo ou elipse, triângulo, quadrilátero, arco ou
+polilinha, e o nome aparece na tela de cima. Ainda segurando, arraste para mudar
+o tamanho e girar; `R` força círculo, quadrado, triângulo equilátero ou linha em
+45°. Em camada vetorial sai um caminho comum, editável; na raster, a forma é
+pintada com o pincel escolhido. **Auto**, na aba **Criar**, liga e desliga. Não
+vale para a Borracha, **Misturar** e **Borrar**.
+
+### Simetria
+
+Aba **Criar**: **Vert**, **Horiz**, **Quad** ou **Radial** (de 2 a 12 setores).
+Pincel, Borracha na camada raster, Formas, forma automática e Caneta repetem o
+que você faz. Texto, balde e a Borracha vetorial não. O centro se move em
+**Ajustar**.
+
+Em camada vetorial as cópias entram junto, num grupo. Com **Espelho vivo**
+(ligado de início), editar os nós de uma delas mexe em todas; **Separar** acaba
+com isso.
+
+### Grade e perspectiva
+
+**Grade** quadrada (**Quad**) ou isométrica (**Isom**), de 4 a 64 px. Com
+**Encaixar**, os pontos das Formas, da Caneta, da forma automática, dos nós
+arrastados e do centro de simetria vão para o cruzamento a até 4 px.
+
+**Perspec.** liga 1, 2 ou 3 pontos de fuga. Com **Assistir**, os primeiros 8 px
+do traço escolhem a direção (um ponto de fuga, horizontal ou vertical) e o
+resto segue reto nela. Um botão **Assistir** no canto da tela de baixo liga e
+desliga sem abrir o menu.
+
+**Ajustar** afasta o desenho: arraste os pontos de fuga (podem ficar fora do
+canvas) e o centro de simetria; arraste no vazio para andar e use o Circle Pad
+para o zoom. A barra tem **Centralizar**, **Assistir** e **Concluir**. As guias
+são gravadas com o desenho e não saem no PNG nem no SVG.
+
+### Caneta
+
+Aba **Criar**, **Caneta**. Um toque põe um nó de quina; tocar e arrastar põe um
+nó liso e puxa as alças. Tocar no primeiro nó fecha o caminho. **Fechar**,
+**Concluir** ou `B` terminam, **Apagar nó** tira o último e **Sair** conclui e
+deixa a ferramenta. Enquanto o caminho está aberto, cada nó é um passo do
+desfazer; terminado, o caminho inteiro é um passo só. Em camada raster ele vira
+pixels.
+
+### Texto
+
+Aba **Criar**, **Texto**: o teclado abre (até 100 letras, várias linhas) e o
+texto aparece no meio da vista. Arraste para posicionar; a barra de baixo tem
+**Fonte**, **A -**/**A +**, o alinhamento, **Editar**, **Cor**, o espaço entre
+letras e entre linhas, **Cancelar** e **Colocar**. `B` cancela; trocar de
+ferramenta ou abrir o menu coloca.
+
+Em camada vetorial cada letra vira um caminho preenchido, e o texto é um grupo
+que se move, escala e gira junto; escolher uma espessura em **Cor** dá contorno
+a ele. Na raster ele vira pixels de borda suave. Depois de colocado não dá para
+reescrever.
+
+Vêm três fontes (sem serifa, serifada e monoespaçada, da família DejaVu). Para
+usar outras, copie arquivos `.ttf` de até 3 MB para `sdmc:/3dsilu/fontes/`. Use
+só fontes de origem confiável: o leitor de fontes não se protege de arquivo
+malformado de propósito.
+
 ### Mover
 
 | Gesto | Ação |
@@ -423,7 +497,8 @@ tipo e troca o de uma camada vazia.
 ## Arquivos
 
 - `source/` — o app
-- `romfs/` — os pincéis embutidos, gerados por `node scripts/gerar-pinceis.js`
+- `romfs/` — os pincéis embutidos, gerados por `node scripts/gerar-pinceis.js`,
+  e as fontes DejaVu, com a licença delas
 - `testes/` — testes do PC e desenhos de exemplo no formato antigo
 - `ROADMAP.md` — funcionalidades a caminho, por fase
 - `MVP.md` — escopo, arquitetura, decisões com o porquê, e o roadmap
@@ -434,11 +509,13 @@ tipo e troca o de uma camada vazia.
 No cartão SD, em `sdmc:/3dsilu/`:
 
 - `<nome>.ilu` — um desenho: as camadas, com caminhos vetoriais e
-  máscaras. O formato atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
+  máscaras, e as guias. O formato atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
   salvar, e aí versões antigas do app não os abrem mais. A seleção não é
-  gravada
+  gravada. Uma versão do app anterior à aba **Criar** ignora as guias e
+  desenha o texto vetorial com um contorno fino e sem os furos das letras
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
 - `referencia.png` — se existir, aparece na tela de cima
-- `suavizacao.cfg` — a suavização, a corda e a média escolhidas
+- `suavizacao.cfg` — a suavização, a corda, a média e o **Auto** escolhidos
+- `fontes/` — as suas fontes `.ttf`
 - `pinceis/` — os seus pincéis e as imagens deles
