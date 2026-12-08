@@ -61,7 +61,7 @@ static void bucketStart(int x, int y)
 	if (!bkRegion || (bkAll && !bkRef)) { bucketCancel(); lockWarn(OP_MEMORY); return; }
 	undoPush();
 	memcpy(strokeBase, canvas, n * 4);
-	if (bkRef) composeRect(bkRef, NULL, true, 0, doc.n, 0, 0, CANVAS_W, CANVAS_H);
+	if (bkRef) composeArt(bkRef);
 	bkX = x; bkY = y;
 	busyBegin();
 	bucketApply();

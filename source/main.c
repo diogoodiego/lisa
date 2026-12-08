@@ -26,6 +26,7 @@
 #include "construcao.h"
 #include "forma.h"
 #include "texto.h"
+#include "imagem.h"
 #include "ui.h"
 #include <sys/stat.h>
 
@@ -76,11 +77,13 @@ static bool bucketMode;
 static void brushOpen(void), brushClose(void);
 static void bucketEnter(void), bucketLeave(void), bucketCancel(void);
 // As ferramentas de construcao (construir.h): caneta, texto e ajuste das guias
-enum { BM_NONE, BM_PEN, BM_TEXT, BM_GUIDES };
+enum { BM_NONE, BM_PEN, BM_TEXT, BM_GUIDES, BM_REF };
 static int    buildMode;
 static bool   quickShapes = true;     // segurar o traco vira forma
 static Mirror liveMir;                // o espelho ao vivo do caminho em edicao
 static void buildLeave(void), buildDiscard(void);
+static void refEnter(void), refLeave(void);   // referencias.h
+static void rpClose(void);
 static bool penHistory(int dir);
 static void menuBuildTab(int x, int row);
 static void menuDrawBuild(C2D_TextBuf buf);
@@ -126,9 +129,16 @@ static float vz = 1, vx, vy;      // vista da tela de baixo: zoom e canto
 static float colH = 0.0f, colS = 0.0f, colV = 0.12f;
 
 // camada que o toque nao altera
+// Nao recebe tinta: travada, oculta ou so de imagens de referencia.
 static bool layerShut(int i)
 {
-	return layer[i].locked || layer[i].hidden;
+	return layer[i].locked || layer[i].hidden || layer[i].kind == LK_REF;
+}
+
+// O aviso para quem tentou.
+static const char *shutText(int i)
+{
+	return layer[i].kind == LK_REF ? OP_REF : layer[i].hidden ? OP_HIDDEN : OP_LOCKED;
 }
 
 // As `max` camadas que a tela de cima mostra, com a ativa sempre entre elas.
@@ -1400,6 +1410,7 @@ static bool menuOpen;
 #include "estudio.h"
 #include "balde.h"
 #include "construir.h"
+#include "referencias.h"
 
 // Tela de cima: as quatro ferramentas e, acima delas, o botao do menu.
 static void drawBar(C2D_TextBuf buf)
@@ -1848,7 +1859,7 @@ int main(void)
 						pen = 3;                 // o resto do toque nao pinta
 					}
 				} else if (layerShut(active)) {
-					lockWarn(layer[active].hidden ? "Camada oculta" : "Camada bloqueada");
+					lockWarn(shutText(active));
 					pen = 3;
 				} else if (tool) {
 					float x = vx + t.px / vz, y = vy + t.py / vz;
@@ -1966,6 +1977,9 @@ int main(void)
 		if (atHome) {
 			homeDrawTop(textBuf);
 			if (flashFrames > 0) C2D_DrawRectSolid(372, 4, 0.5f, 20, 8, UI_BAD);
+		} else if (buildMode == BM_REF && rpOpen) {
+			rpDrawTop(textBuf);
+			if (lockFrames > 0) { lockFrames--; text(textBuf, lockMsg, 8, 214, 0.59f, UI_BAD); }
 		} else if (buildMode == BM_GUIDES) {
 			guideScene(top, 400, 200, 120, gdZ * 1.3f, 240);
 		} else if (brushScreen == BRS_STUDIO) {
@@ -2020,6 +2034,7 @@ int main(void)
 					                    maskEdit && i == active ? UI_ACCENT : UI_MUTED);
 				}
 				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, ix, ty + th_ - 14, UI_MUTED, 0.3f);
+				if (layer[i].kind == LK_REF)    uiIcon(IC_IMAGE, ix, ty + th_ - 14, UI_MUTED, 0.3f);
 				if (layer[i].hidden) {
 					C2D_DrawRectSolid(tx, ty, 0.32f, tw_, th_, UI_SCRIM);
 					uiIcon(IC_EYE_OFF, tx + tw_ / 2 - 7, ty + th_ / 2 - 7, UI_TEXT, 0.4f);
@@ -2152,6 +2167,7 @@ int main(void)
 			}
 			if (buildMode == BM_PEN && !picker && !shapeWin) penDraw(textBuf);
 			if (buildMode == BM_TEXT) textDraw(textBuf);
+			if (buildMode == BM_REF && !menuOpen) refDrawUI(textBuf);
 			if (assistChip()) assistChipDraw(textBuf);
 			// anel de espessura: onde a caneta aperta o canvas
 			if (!selMode && !nodeMode && !menuOpen && !picker && !shapeWin && !dropper && !bucketMode &&

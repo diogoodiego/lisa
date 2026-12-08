@@ -878,12 +878,15 @@ um deles escolhe aquela cor. Tudo em HSV, que é o espaço que a paleta já usa.
 
 ### 6.4 Câmera e referência
 
+**Feito antes da fase:** a camada de referência, com até 8 imagens PNG ou JPG
+no canvas, fora do PNG e do time-lapse (ver o README). O conta-gotas já pega a
+cor delas. Falta o que segue:
+
 - **Fotografar a referência**: a câmera externa (serviço `cam:u`) em VGA,
   com prévia ao vivo na tela de cima. O botão `A` captura, e a foto vai para
-  `sdmc:/3dsilu/referencias/` e para o slot de referência.
-- **Várias referências** por desenho, uma visível por vez, trocadas pelo menu.
-- **Zoom e deslocamento na referência**, na tela de cima.
-- **Conta-gotas na referência**: a tela de cima não tem toque. Abrir a
+  `sdmc:/3dsilu/referencias/` e para a camada de referência.
+- **Zoom e deslocamento na referência da tela de cima** (`referencia.png`).
+- **Conta-gotas na referência da tela de cima**: ela não tem toque. Abrir a
   referência temporariamente na tela de baixo, tocar para pegar a cor, e ela
   volta para cima.
 

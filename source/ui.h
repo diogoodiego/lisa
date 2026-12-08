@@ -20,7 +20,7 @@ enum {
 	IC_OPEN, IC_COPY, IC_PENCIL, IC_PLAY, IC_PAUSE, IC_POWER, IC_PREVNEXT, IC_DROPPER,
 	IC_RECT, IC_ELLIPSE, IC_LINE, IC_LOCK,     // as tres formas ficam juntas
 	IC_SHAPES, IC_LIST, IC_GROUP, IC_UNGROUP, IC_UNLOCK, IC_EYE, IC_EYE_OFF,
-	IC_UP, IC_DOWN
+	IC_UP, IC_DOWN, IC_IMAGE
 };
 
 static void ln(float x0, float y0, float x1, float y1, u32 c, float z)
@@ -104,6 +104,8 @@ static void uiIcon(int id, float x, float y, u32 c, float z)
 		break;
 	case IC_UP: tri(x+7,y+1,x+1,y+8,x+13,y+8,c,z); C2D_DrawRectSolid(x+5,y+8,z,4,5,c); break;
 	case IC_DOWN: tri(x+7,y+13,x+1,y+6,x+13,y+6,c,z); C2D_DrawRectSolid(x+5,y+1,z,4,5,c); break;
+	case IC_IMAGE: box(x+1,y+2,12,10,c,z); tri(x+2,y+11,x+6,y+6,x+10,y+11,c,z);
+		C2D_DrawCircleSolid(x+10,y+5,z,1.5f,c); break;
 	default: break;
 	}
 }

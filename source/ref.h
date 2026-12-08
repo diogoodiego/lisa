@@ -42,6 +42,46 @@ static void refShrink(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, in
 	}
 }
 
+// Poe na textura os pixels do app (RGBA, r no byte alto), ate REF_TEX de lado.
+// A textura e criada uma vez e reaproveitada.
+static bool refUpload(RefImage *ref, const u32 *px, int dw, int dh)
+{
+	ref->ok = false;
+	if (dw > REF_TEX || dh > REF_TEX) return false;
+	// A textura e POT; a imagem vai no canto superior esquerdo, como as camadas
+	u32 *tile = (u32 *)linearAlloc((size_t)REF_TEX * REF_TEX * 4);
+	if (!tile) return false;
+	memset(tile, 0, (size_t)REF_TEX * REF_TEX * 4);
+	for (int y = 0; y < dh; y++)
+		memcpy(tile + (size_t)y * REF_TEX, px + (size_t)y * dw, (size_t)dw * 4);
+
+	if (!ref->tex.data) {
+		if (!C3D_TexInit(&ref->tex, REF_TEX, REF_TEX, GPU_RGBA8)) { linearFree(tile); return false; }
+		C3D_TexSetFilter(&ref->tex, GPU_LINEAR, GPU_LINEAR);
+	}
+	GSPGPU_FlushDataCache(tile, (size_t)REF_TEX * REF_TEX * 4);
+	C3D_SyncDisplayTransfer(
+		tile,                 GX_BUFFER_DIM(REF_TEX, REF_TEX),
+		(u32 *)ref->tex.data, GX_BUFFER_DIM(REF_TEX, REF_TEX),
+		GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_FLIP_VERT(0) |
+		GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+		GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+		GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+	linearFree(tile);
+
+	ref->w = dw; ref->h = dh;
+	ref->sub.width  = dw;
+	ref->sub.height = dh;
+	ref->sub.left   = 0.0f;
+	ref->sub.top    = 1.0f;
+	ref->sub.right  = (float)dw / REF_TEX;
+	ref->sub.bottom = 1.0f - (float)dh / REF_TEX;
+	ref->img.tex    = &ref->tex;
+	ref->img.subtex = &ref->sub;
+	ref->ok = true;
+	return true;
+}
+
 static bool refLoad(RefImage *ref, const char *path)
 {
 	png_image pi;
@@ -64,48 +104,26 @@ static bool refLoad(RefImage *ref, const char *path)
 	if (dw < 1) dw = 1;
 	if (dh < 1) dh = 1;
 
-	// A textura e POT; a imagem vai no canto superior esquerdo, como as camadas
-	u8 *tile = (u8 *)linearAlloc((size_t)REF_TEX * REF_TEX * 4);
-	if (!tile) { free(raw); return false; }
-	memset(tile, 0, (size_t)REF_TEX * REF_TEX * 4);
-
 	u8 *small = (f == 1) ? raw : (u8 *)malloc((size_t)dw * dh * 4);
-	if (!small) { free(raw); linearFree(tile); return false; }
+	u32 *out = (u32 *)malloc((size_t)dw * dh * 4);
+	if (!small || !out) {
+		if (small != raw) free(small);
+		free(raw);
+		free(out);
+		return false;
+	}
 	if (f != 1) refShrink(raw, sw, sh, small, dw, dh, f);
 
-	// RGBA do png -> A,B,G,R que a GPU quer
-	for (int y = 0; y < dh; y++) {
-		const u8 *s = small + (size_t)y * dw * 4;
-		u32      *d = (u32 *)tile + (size_t)y * REF_TEX;
-		for (int x = 0; x < dw; x++, s += 4)
-			d[x] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
+	// RGBA do png -> os pixels do app
+	for (size_t i = 0; i < (size_t)dw * dh; i++) {
+		const u8 *p = small + i * 4;
+		out[i] = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 	}
-	if (f != 1) free(small);
+	if (small != raw) free(small);
 	free(raw);
-
-	if (!C3D_TexInit(&ref->tex, REF_TEX, REF_TEX, GPU_RGBA8)) { linearFree(tile); return false; }
-	C3D_TexSetFilter(&ref->tex, GPU_LINEAR, GPU_LINEAR);
-	GSPGPU_FlushDataCache(tile, (size_t)REF_TEX * REF_TEX * 4);
-	C3D_SyncDisplayTransfer(
-		(u32 *)tile,          GX_BUFFER_DIM(REF_TEX, REF_TEX),
-		(u32 *)ref->tex.data, GX_BUFFER_DIM(REF_TEX, REF_TEX),
-		GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_FLIP_VERT(0) |
-		GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-		GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-		GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-	linearFree(tile);
-
-	ref->w = dw; ref->h = dh;
-	ref->sub.width  = dw;
-	ref->sub.height = dh;
-	ref->sub.left   = 0.0f;
-	ref->sub.top    = 1.0f;
-	ref->sub.right  = (float)dw / REF_TEX;
-	ref->sub.bottom = 1.0f - (float)dh / REF_TEX;
-	ref->img.tex    = &ref->tex;
-	ref->img.subtex = &ref->sub;
-	ref->ok = true;
-	return true;
+	bool ok = refUpload(ref, out, dw, dh);
+	free(out);
+	return ok;
 }
 
 // Desenha cabendo dentro da caixa, sem distorcer

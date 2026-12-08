@@ -8,7 +8,8 @@
 //  - camada: uma que entrou ou saiu do documento;
 //  - selecao: a de antes (ou nenhuma), comprimida;
 //  - atributos: opacidade, modo, estados, nome e tipo;
-//  - ordem: duas camadas vizinhas que trocaram de lugar.
+//  - ordem: duas camadas vizinhas que trocaram de lugar;
+//  - referencia: a lista de imagens de uma camada.
 //
 // Em todas, a entrada guarda o OUTRO estado, entao a mesma troca serve de ida
 // e de volta. Entradas ligadas (join) formam um passo so, como o mesclar.
@@ -26,7 +27,7 @@
 
 #define UNDO_MAX 256
 
-enum { UK_PIXELS, UK_PATHS, UK_NODES, UK_LIST, UK_MASK, UK_SEL, UK_SLOT, UK_ATTR, UK_ORDER };
+enum { UK_PIXELS, UK_PATHS, UK_NODES, UK_LIST, UK_MASK, UK_SEL, UK_REF, UK_SLOT, UK_ATTR, UK_ORDER };
 
 typedef struct {
 	u8    kind, layer;
@@ -45,6 +46,8 @@ typedef struct {
 	u8    flags, width;
 	u32   rgba;
 	Path *list;                       // PATHS_MAX entradas; vale ate hi
+	RefItem *ref;                     // REF_MAX entradas; vale ate refN
+	u8    refN;
 	u32   bytes;                      // quanto ela pesa no limite
 } Undo;
 
@@ -83,6 +86,10 @@ static void undoRelease(Undo *e)
 	if (e->held) {
 		layerFree(e->held);
 		free(e->held);
+	}
+	if (e->ref) {
+		refListDrop(e->ref, e->refN);
+		free(e->ref);
 	}
 	undoBytes -= e->bytes;
 	memset(e, 0, sizeof *e);
@@ -302,6 +309,26 @@ static const Node *undoOrig(int pi)
 	return e->kind == UK_LIST ? e->list[pi].n : e->nodes;
 }
 
+// ------------------------------------------------------------ referencia
+
+// Guarda a lista de imagens de antes de mexer nela. `extra` e o peso das que vao
+// sobrar so no historico. Nao conta para o time-lapse: referencia nao aparece
+// nele.
+static bool undoRefPush(int li, u32 extra)
+{
+	undoFlush();
+	Layer *L = &layer[li];
+	RefItem *copy = (RefItem *)malloc(sizeof(RefItem) * REF_MAX);
+	if (!copy) return false;
+	refListCopy(copy, L->ref, L->refs);
+	bool tl = tlPending;
+	Undo e = { .kind = UK_REF, .layer = li, .ref = copy, .refN = L->refs,
+	           .bytes = sizeof(RefItem) * REF_MAX + extra };
+	undoAdd(e);
+	tlPending = tl;
+	return true;
+}
+
 // ---------------------------------------------------------- camada inteira
 
 // Tira a camada do documento e a guarda na entrada: pixels e mascara
@@ -320,6 +347,7 @@ static bool slotOut(Undo *e)
 		return false;
 	}
 	u32 bytes = zl + ml + sizeof(Layer);
+	for (int k = 0; k < L->refs; k++) bytes += refPicBytes(L->ref[k].pic);
 	if (L->path) {
 		bytes += PATHS_MAX * sizeof(Path);
 		for (int k = 0; k < L->pathsHi; k++) bytes += L->path[k].count * sizeof(Node);
@@ -356,6 +384,7 @@ static bool slotIn(Undo *e)
 	e->z = e->maskZ = NULL;
 	e->zLen = e->maskLen = e->bytes = 0;
 	if (layer[e->layer].kind == LK_VECTOR) bakeLayer(e->layer);
+	if (layer[e->layer].kind == LK_REF) refBake(e->layer, true);
 	return true;
 }
 
@@ -378,6 +407,13 @@ static bool undoStep(int at)
 		free(e->z);
 		undoBytes = undoBytes - e->bytes + zl;
 		e->z = z; e->zLen = e->bytes = zl;
+		return true;
+	}
+	if (e->kind == UK_REF) {                       // fora do time-lapse
+		RefItem *t = L->ref; L->ref = e->ref; e->ref = t;
+		u8 nr = L->refs; L->refs = e->refN; e->refN = nr;
+		refBake(li, true);
+		projDirty = true;
 		return true;
 	}
 	projDirty = tlPending = true;

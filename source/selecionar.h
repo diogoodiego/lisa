@@ -80,7 +80,7 @@ static void areaWand(int x, int y)
 	if (!m || !stack || (wandAll && !img)) {
 		lockWarn(OP_MEMORY);
 	} else {
-		if (img) composeRect(img, NULL, true, 0, doc.n, 0, 0, CANVAS_W, CANVAS_H);
+		if (img) composeArt(img);
 		areaFlood(m, img ? img : layer[active].px, x, y, wandTol * 255 / 100, wandContig, stack);
 		areaSay(areaCombine(m, areaComb));
 	}

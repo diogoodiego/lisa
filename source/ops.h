@@ -10,6 +10,7 @@
 static const char *const OP_MEMORY = "Sem mem\xC3\xB3ria";
 static const char *const OP_LOCKED = "Camada bloqueada";
 static const char *const OP_HIDDEN = "Camada oculta";
+static const char *const OP_REF    = "Camada de refer\xC3\xAAncia";
 
 // Poe no documento uma camada ja montada e registra a entrada.
 static void opInsert(int at, const Layer *nl, bool join)
@@ -74,6 +75,17 @@ static const char *opMove(int dir)
 	return NULL;
 }
 
+// Camada de referencia vazia no fundo, onde nao cobre o que se desenha.
+static const char *opNewRef(void)
+{
+	undoFlush();
+	if (opFull()) return "Limite de camadas";
+	Layer nl;
+	if (!layerAlloc(&nl, doc.w, doc.h, LK_REF)) return OP_MEMORY;
+	opInsert(0, &nl, false);
+	return NULL;
+}
+
 // Registra uma mudanca de atributos ja feita; `before` e como estava.
 static void opAttrDone(int li, const LayerAttr *before)
 {
@@ -95,6 +107,7 @@ static const char *opAttr(int li, const LayerAttr *a)
 
 static const char *opToggle(int li, u8 flag)
 {
+	if (layer[li].kind == LK_REF && (flag & (LF_ALPHA | LF_CLIP))) return OP_REF;
 	LayerAttr a = layerAttr(&layer[li]);
 	a.flags ^= flag;
 	return opAttr(li, &a);
@@ -103,6 +116,7 @@ static const char *opToggle(int li, u8 flag)
 static bool layerEmpty(int li)
 {
 	if (layer[li].kind == LK_VECTOR) return layer[li].paths == 0;
+	if (layer[li].kind == LK_REF) return layer[li].refs == 0;
 	for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
 		if (layer[li].px[i] & 0xFF) return false;
 	return true;
@@ -114,6 +128,7 @@ static const char *opToggleKind(void)
 	undoFlush();
 	if (layer[active].locked) return OP_LOCKED;
 	if (layer[active].hidden) return OP_HIDDEN;
+	if (layer[active].kind == LK_REF) return OP_REF;
 	if (!layerEmpty(active)) return "Camada com desenho";
 	LayerAttr a = layerAttr(&layer[active]);
 	a.kind = a.kind == LK_VECTOR ? LK_RASTER : LK_VECTOR;
@@ -166,6 +181,7 @@ static const char *opMergeDown(bool *baked)
 	if (!active) return "N\xC3\xA3o h\xC3\xA1 camada abaixo";
 	int    at = active - 1;
 	Layer *B = &layer[at], *T = &layer[active];
+	if (B->kind == LK_REF || T->kind == LK_REF) return OP_REF;
 	if (B->locked || T->locked) return OP_LOCKED;
 	if (B->hidden || T->hidden) return OP_HIDDEN;
 
@@ -216,6 +232,7 @@ static const char *opMaskNew(void)
 	undoFlush();
 	Layer *L = &layer[active];
 	if (L->locked) return OP_LOCKED;
+	if (L->kind == LK_REF) return OP_REF;
 	if (!L->mask) {
 		size_t n = (size_t)CANVAS_W * CANVAS_H;
 		L->mask = (u8 *)malloc(n);
@@ -283,5 +300,87 @@ static const char *opMaskApply(void)
 	int at = active;
 	if (!opRemove(at, false)) { layerFree(&nl); return OP_MEMORY; }
 	opInsert(at, &nl, true);
+	return NULL;
+}
+
+// ------------------------------------------------------------- referencia
+
+// A camada de referencia em \`li\` aceita mexer nas imagens?
+static const char *refShut(int li)
+{
+	if (layer[li].locked) return OP_LOCKED;
+	if (layer[li].hidden) return OP_HIDDEN;
+	return layer[li].kind == LK_REF ? NULL : "N\xC3\xA3o \xC3\xA9 refer\xC3\xAAncia";
+}
+
+// Poe a imagem por cima das outras, no meio de (cx, cy). A lista passa a ser
+// mais uma dona de \`pic\`.
+static const char *opRefAdd(int li, RefPic *pic, float cx, float cy)
+{
+	const char *err = refShut(li);
+	if (err) return err;
+	if (refTotal() >= REF_MAX) return "Limite de 8 imagens";
+	if (!undoRefPush(li, 0)) return OP_MEMORY;
+	Layer *L = &layer[li];
+	refPlace(&L->ref[L->refs], pic, CANVAS_W, CANVAS_H, cx, cy, L->refs);
+	pic->uses++;
+	L->refs++;
+	refBake(li, true);
+	return NULL;
+}
+
+static const char *opRefRemove(int li, int at)
+{
+	const char *err = refShut(li);
+	if (err) return err;
+	Layer *L = &layer[li];
+	if (at < 0 || at >= L->refs) return NULL;
+	if (!undoRefPush(li, refPicBytes(L->ref[at].pic))) return OP_MEMORY;
+	refPicDrop(L->ref[at].pic);
+	memmove(&L->ref[at], &L->ref[at + 1], (size_t)(L->refs - at - 1) * sizeof(RefItem));
+	L->refs--;
+	refBake(li, true);
+	return NULL;
+}
+
+static const char *opRefClear(int li)
+{
+	const char *err = refShut(li);
+	if (err) return err;
+	Layer *L = &layer[li];
+	if (!L->refs) return NULL;
+	u32 bytes = 0;
+	for (int i = 0; i < L->refs; i++) bytes += refPicBytes(L->ref[i].pic);
+	if (!undoRefPush(li, bytes)) return OP_MEMORY;
+	refListDrop(L->ref, L->refs);
+	L->refs = 0;
+	refBake(li, true);
+	return NULL;
+}
+
+// Leva a imagem \`at\` para cima de todas; ela passa a ser a ultima.
+static const char *opRefRaise(int li, int at)
+{
+	const char *err = refShut(li);
+	if (err) return err;
+	Layer *L = &layer[li];
+	if (at < 0 || at >= L->refs - 1) return NULL;
+	if (!undoRefPush(li, 0)) return OP_MEMORY;
+	RefItem it = L->ref[at];
+	memmove(&L->ref[at], &L->ref[at + 1], (size_t)(L->refs - at - 1) * sizeof(RefItem));
+	L->ref[L->refs - 1] = it;
+	refBake(li, true);
+	return NULL;
+}
+
+static const char *opRefFlip(int li, int at)
+{
+	const char *err = refShut(li);
+	if (err) return err;
+	Layer *L = &layer[li];
+	if (at < 0 || at >= L->refs) return NULL;
+	if (!undoRefPush(li, 0)) return OP_MEMORY;
+	L->ref[at].flip ^= 1;
+	refBake(li, true);
 	return NULL;
 }

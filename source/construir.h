@@ -8,7 +8,9 @@
 #include <dirent.h>
 #include <strings.h>
 
-static void buildBegin(void);
+static void buildBegin(void), buildBack(void);
+static void refInput(u32 kDown, u32 kHeld);
+static bool rpOpen;
 
 // Poe o desenho como mudado para as guias irem para o arquivo.
 static void guidesTouched(void) { projDirty = true; }
@@ -369,7 +371,7 @@ static void penFinish(bool closed)
 		Path p = penPath(closed);
 		Node *cp = (Node *)malloc(sizeof(Node) * penCount);
 		if (layerShut(active)) {
-			lockWarn("Camada bloqueada");
+			lockWarn(shutText(active));
 		} else if (!cp || (L->kind == LK_VECTOR && !maskEdit && L->paths >= PATHS_MAX)) {
 			lockWarn("N\xC3\xA3o cabe nesta camada");
 		} else {
@@ -420,7 +422,7 @@ static void penInput(u32 kDown, u32 kHeld)
 	}
 	float x = vx + t.px / vz, y = vy + t.py / vz;
 	if (penTouch == 1) {
-		if (layerShut(active)) { lockWarn("Camada bloqueada"); penTouch = 0; swallow = true; return; }
+		if (layerShut(active)) { lockWarn(shutText(active)); penTouch = 0; swallow = true; return; }
 		float fx = (float)penNode[0].x / SUB - x, fy = (float)penNode[0].y / SUB - y;
 		penClosing = penCount >= 2 && fx * fx + fy * fy <= 81.0f / (vz * vz);     // 9 px
 		if (!penClosing) {
@@ -605,7 +607,7 @@ static void textRebuild(void)
 static void textEnter(void)
 {
 	buildBegin();          // o mover devolve a camada de quem desenha antes de tudo
-	if (layerShut(active)) { lockWarn(layer[active].hidden ? "Camada oculta" : "Camada bloqueada"); return; }
+	if (layerShut(active)) { lockWarn(shutText(active)); return; }
 	fontN = 0;
 	fontsScan("romfs:/fontes");
 	fontsScan("sdmc:/3dsilu/fontes");
@@ -783,6 +785,7 @@ static void buildLeave(void)
 {
 	if (buildMode == BM_PEN) penFinish(false);
 	else if (buildMode == BM_TEXT) textCommit(false);
+	else if (buildMode == BM_REF)  refLeave();
 	buildMode = BM_NONE;
 }
 
@@ -790,6 +793,7 @@ static void buildLeave(void)
 static void buildDiscard(void)
 {
 	if (buildMode == BM_TEXT) textDone();
+	rpClose();
 	buildMode = BM_NONE;
 	penCount = penHi = 0;
 	qsLive = false;
@@ -800,14 +804,20 @@ static void buildInput(u32 kDown, u32 kHeld)
 {
 	if (buildMode == BM_PEN)       penInput(kDown, kHeld);
 	else if (buildMode == BM_TEXT) textInput(kDown, kHeld);
+	else if (buildMode == BM_REF)  refInput(kDown, kHeld);
 	else                           guideInput(kDown, kHeld);
 }
 
-// B conclui a caneta, desiste do texto e fecha o ajuste das guias.
+// B conclui a caneta e a referencia, desiste do texto e fecha o ajuste das
+// guias. Na lista de imagens, volta.
 static void buildBack(void)
 {
 	if (buildMode == BM_PEN)       penFinish(false);
 	else if (buildMode == BM_TEXT) textCancel();
+	else if (buildMode == BM_REF) {
+		if (rpOpen && layer[active].refs) rpClose();
+		else                              refLeave();
+	}
 	else                           buildMode = BM_NONE;
 }
 

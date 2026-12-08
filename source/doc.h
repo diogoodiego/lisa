@@ -10,6 +10,7 @@
 #include "proj.h"
 #include "vetor.h"
 #include "pincel.h"
+#include "refs.h"
 
 #define DOC_W      320       // os desenhos novos
 #define DOC_H      240
@@ -35,6 +36,8 @@ typedef struct {
 	Path *path;            // PATHS_MAX entradas, so na vetorial
 	u16   paths;           // validos agora
 	u16   pathsHi;         // alocados (os acima de paths esperam refazer)
+	RefItem *ref;          // REF_MAX entradas, so na de referencia
+	u8    refs;            // imagens nela
 	u8    kind;
 	u8    opacity;         // 255 = inteira
 	u8    blend;           // BL_*
@@ -165,12 +168,15 @@ static void layerFree(Layer *L)
 {
 	for (int i = 0; i < L->pathsHi; i++) pathFree(&L->path[i]);
 	free(L->path);
+	refListDrop(L->ref, L->refs);
+	free(L->ref);
 	free(L->px);
 	free(L->mask);
 	memset(L, 0, sizeof *L);
 }
 
-// A lista de caminhos so existe na vetorial. So chame com a camada vazia.
+// A lista de caminhos so existe na vetorial e a de imagens so na de
+// referencia. So chame com a camada vazia.
 static bool layerSetKind(Layer *L, u8 kind)
 {
 	if (kind == LK_VECTOR && !L->path) {
@@ -181,6 +187,15 @@ static bool layerSetKind(Layer *L, u8 kind)
 		free(L->path);
 		L->path = NULL;
 		L->paths = L->pathsHi = 0;
+	}
+	if (kind == LK_REF && !L->ref) {
+		L->ref = (RefItem *)calloc(REF_MAX, sizeof(RefItem));
+		if (!L->ref) return false;
+	} else if (kind != LK_REF) {
+		refListDrop(L->ref, L->refs);
+		free(L->ref);
+		L->ref = NULL;
+		L->refs = 0;
 	}
 	L->kind = kind;
 	return true;
@@ -250,7 +265,30 @@ static bool layerCopy(Layer *dst, const Layer *src)
 		memcpy(dst->mask, src->mask, n);
 	}
 	if (src->kind == LK_VECTOR && !pathsAppend(dst, src)) { layerFree(dst); return false; }
+	if (src->kind == LK_REF) {
+		refListCopy(dst->ref, src->ref, src->refs);
+		dst->refs = src->refs;
+	}
 	return true;
+}
+
+// Reassa os pixels de uma camada de referencia. `smooth` falso e o rascunho de
+// enquanto se arrasta.
+static void refBake(int li, bool smooth)
+{
+	Layer *L = &layer[li];
+	refBakeInto(L->px, doc.w, doc.h, L->ref, L->refs, smooth);
+	L->thumbDirty = true;
+	if (li == active) docDirtyAll();
+	else              vistaInvalidate();
+}
+
+// Imagens de referencia no desenho inteiro.
+static int refTotal(void)
+{
+	int n = 0;
+	for (int i = 0; i < doc.n; i++) n += layer[i].refs;
+	return n;
 }
 
 static void thumbsDirtyAll(void)

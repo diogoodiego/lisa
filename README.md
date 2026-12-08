@@ -38,7 +38,8 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 - Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
 - Time-lapse de cada desenho
-- Imagem de referência carregada do cartão
+- Camada de referência: até 8 imagens (PNG ou JPG) no canvas, que se movem,
+  redimensionam, giram e espelham, e ficam fora do PNG e do time-lapse
 - Retângulo, elipse e linha por arrasto, com alças para redimensionar
 - Forma automática: segurar a caneta no fim do traço o transforma em linha,
   elipse, polígono ou arco
@@ -53,8 +54,8 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 - **Console**: 3DS com firmware modificado (Luma3DS) e o Homebrew Launcher
 - **Emulador**: [Azahar](https://azahar-emu.org/) abre o `.3dsx` direto
 - **Build**: [Docker Desktop](https://www.docker.com/products/docker-desktop/),
-  ou [devkitPro](https://devkitpro.org/) com `3ds-dev` mais `3ds-libpng`
-  (`pacman -S 3ds-libpng`)
+  ou [devkitPro](https://devkitpro.org/) com `3ds-dev`, `3ds-libpng` e
+  `3ds-libjpeg-turbo` (`pacman -S 3ds-libpng 3ds-libjpeg-turbo`)
 
 ## Preparar
 
@@ -267,6 +268,7 @@ primeira da lista, e a barra de rolagem aparece a partir da quinta.
 | **Subir**, **Descer** | muda a ordem |
 | Barra | opacidade da camada escolhida |
 | **Raster**, **Vetor** | camada nova acima da escolhida |
+| **Refer.** | as imagens de referência (ver [Camada de referência](#camada-de-referência)) |
 | **Duplicar**, **Apagar** | a escolhida |
 | **Mesclar** | junta a escolhida com a de baixo |
 | **Opções** | modo de mesclagem, bloquear alfa, recorte, máscara, renomear, limpar, trocar raster/vetor (só vazia) e lista de elementos |
@@ -303,6 +305,40 @@ troca o que aparece e **Tirar** apaga só a máscara.
 
 No SVG, a camada vetorial leva a opacidade, o modo (`mix-blend-mode`) e a
 máscara e o recorte como `<mask>` com imagem embutida.
+
+### Camada de referência
+
+Uma camada só para as imagens que você usa de modelo ou para decalcar. Copie
+arquivos PNG ou JPG para `sdmc:/3dsilu/referencias/`, abra a aba **Camadas** e
+toque **Refer.**: a primeira vez cria a camada, embaixo de todas, e abre a lista
+de imagens. Toque num nome para ver na tela de cima; toque de novo, ou em
+**Adicionar ao desenho**, para colocar. Cabem 8 imagens por desenho.
+
+| Gesto | Ação |
+|---|---|
+| Tocar numa imagem | escolhe |
+| Arrastar a imagem | move |
+| Puxar um quadrado da caixa | redimensiona, sem distorcer |
+| Puxar a bolinha acima da caixa | gira (`R` trava de 15 em 15 graus) |
+| Arrastar fora das imagens | anda pela vista, com zoom |
+
+A barra de baixo tem **Adicionar**, **Remover**, **Espelhar**, **P/ cima** (na
+frente das outras imagens), a opacidade da camada (100, 75, 50 e 25%) e
+**Concluir**. `B` também conclui, e o app volta para a camada em que você
+desenhava. Para ajustar de novo, toque **Refer.**, ou escolha a camada e aperte
+`Y`.
+
+As imagens aparecem na tela e nas miniaturas, e o conta-gotas pega a cor delas.
+Elas **não entram no time-lapse nem no PNG exportado**, e o balde, o borrar e a
+varinha em **Tudo** não as enxergam. Não se pinta na camada: ela só guarda imagens. Mover,
+redimensionar, adicionar e remover são passos do desfazer, e a camada se
+reordena, oculta e bloqueia como as outras.
+
+O desenho guarda o nome do arquivo e onde a imagem está, não os pixels. Se o
+arquivo sair do cartão, aparece um quadriculado no lugar, e a imagem volta
+quando o arquivo voltar. Imagens grandes são reduzidas para até 512 px de lado.
+PNG acima de 4 megapixels não abre, e a rotação gravada pela câmera (EXIF) não é
+aplicada.
 
 ### Seleção
 
@@ -438,7 +474,8 @@ espessura e opacidade do elemento), **Encher**, **Descer**, **Subir**,
 
 A vista só anda no Mover. Selecionar vale para caminhos vetoriais: se a camada
 atual é raster, o app vai para a vetorial e volta para a sua quando você sai.
-Num desenho só raster, o Mover apenas anda pela vista.
+Num desenho só raster, o Mover apenas anda pela vista. Com a camada de
+referência escolhida, o Mover ajusta as imagens dela.
 
 ### Edição de nós
 
@@ -512,10 +549,15 @@ No cartão SD, em `sdmc:/3dsilu/`:
   máscaras, e as guias. O formato atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
   salvar, e aí versões antigas do app não os abrem mais. A seleção não é
   gravada. Uma versão do app anterior à aba **Criar** ignora as guias e
-  desenha o texto vetorial com um contorno fino e sem os furos das letras
+  desenha o texto vetorial com um contorno fino e sem os furos das letras. Uma
+  versão sem a camada de referência abre o desenho sem as imagens, e as perde
+  ao salvar
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
-- `referencia.png` — se existir, aparece na tela de cima
+- `referencia.png` — se existir, aparece na tela de cima e entra na lista da
+  camada de referência
+- `referencias/` — as imagens da camada de referência. Renomear ou apagar uma
+  deixa o quadriculado nos desenhos que a usam
 - `suavizacao.cfg` — a suavização, a corda, a média e o **Auto** escolhidos
 - `fontes/` — as suas fontes `.ttf`
 - `pinceis/` — os seus pincéis e as imagens deles

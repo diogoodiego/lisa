@@ -141,22 +141,24 @@ static inline u32 blendOver(u32 d, u32 s, u32 a, int mode)
 
 // ---------------------------------------------------------------- recorte
 
-// A camada que recorta `i`: a primeira sem recorte abaixo. -1 se nenhuma.
+// A camada que recorta `i`: a primeira sem recorte abaixo. -1 se nenhuma. As de
+// referencia nao sao do desenho: o recorte passa por elas.
 static int clipBase(int i)
 {
-	if (i == 0 || !layer[i].clip) return -1;
+	if (i == 0 || !layer[i].clip || layer[i].kind == LK_REF) return -1;
 	int j = i - 1;
-	while (j > 0 && layer[j].clip) j--;
-	return j;
+	while (j > 0 && (layer[j].clip || layer[j].kind == LK_REF)) j--;
+	return layer[j].kind == LK_REF ? -1 : j;
 }
 
 // Uma depois da ultima recortada por `i` (i + 1 se nao recorta nenhuma).
 static int clipTop(int i)
 {
-	int j = i + 1;
-	if (clipBase(i) < 0)
-		while (j < doc.n && layer[j].clip) j++;
-	return j;
+	int j = i + 1, end = i + 1;
+	if (clipBase(i) < 0 && layer[i].kind != LK_REF)
+		for (; j < doc.n && (layer[j].clip || layer[j].kind == LK_REF); j++)
+			if (layer[j].clip) end = j + 1;
+	return end;
 }
 
 // Aparece? Recortada some junto com a base.
@@ -202,9 +204,10 @@ static inline u32 layerAlpha(int i, int base, size_t k)
 // ------------------------------------------------------------- composicao
 
 // Compoe as camadas [from, to) no retangulo dado de `dst`, partindo de `under`
-// ou, sem ele, do papel branco ou do transparente.
-static void composeRect(u32 *dst, const u32 *under, bool paper, int from, int to,
-                        int x0, int y0, int x1, int y1)
+// ou, sem ele, do papel branco ou do transparente. Com `art`, so o desenho: as
+// camadas de referencia ficam de fora.
+static void composeLayers(u32 *dst, const u32 *under, bool paper, int from, int to,
+                          int x0, int y0, int x1, int y1, bool art)
 {
 	size_t w = CANVAS_W;
 	for (int y = y0; y < y1; y++) {
@@ -213,7 +216,7 @@ static void composeRect(u32 *dst, const u32 *under, bool paper, int from, int to
 		else for (int x = x0; x < x1; x++) d[x] = paper ? 0xFFFFFFFFu : 0;
 	}
 	for (int i = from; i < to; i++) {
-		if (!layerSeen(i)) continue;
+		if (!layerSeen(i) || (art && layer[i].kind == LK_REF)) continue;
 		const u32 *s = layer[i].px;
 		int base = clipBase(i), mode = layer[i].blend;
 		for (int y = y0; y < y1; y++) {
@@ -221,6 +224,20 @@ static void composeRect(u32 *dst, const u32 *under, bool paper, int from, int to
 				if (s[k] & 0xFF) dst[k] = blendOver(dst[k], s[k], layerAlpha(i, base, k), mode);
 		}
 	}
+}
+
+// O que se ve na tela, com as referencias.
+static void composeRect(u32 *dst, const u32 *under, bool paper, int from, int to,
+                        int x0, int y0, int x1, int y1)
+{
+	composeLayers(dst, under, paper, from, to, x0, y0, x1, y1, false);
+}
+
+// O desenho inteiro sobre o papel, sem as referencias: o que o balde e a
+// varinha leem.
+static void composeArt(u32 *dst)
+{
+	composeLayers(dst, NULL, true, 0, doc.n, 0, 0, CANVAS_W, CANVAS_H, true);
 }
 
 // Junta as camadas [from, to) sobre transparente.
@@ -239,12 +256,13 @@ static u32 composePaper(size_t at)
 	return c >> 8;
 }
 
-// As camadas visiveis no pixel `at`, sem o papel: o que o borrar le.
+// As camadas visiveis no pixel `at`, sem o papel: o que o borrar le. A
+// referencia nao e tinta.
 static u32 composeClear(size_t at)
 {
 	u32 c = 0;
 	for (int i = 0; i < doc.n; i++)
-		if (layerSeen(i))
+		if (layerSeen(i) && layer[i].kind != LK_REF)
 			c = blendOver(c, layer[i].px[at], layerAlpha(i, clipBase(i), at), layer[i].blend);
 	return c;
 }
@@ -254,11 +272,12 @@ static u32 pickColor(int x, int y)
 	return composePaper((size_t)y * CANVAS_W + x);
 }
 
-// O desenho achatado, em bytes R,G,B,A, como o PNG quer.
+// O desenho achatado, em bytes R,G,B,A, como o PNG quer. Sem as referencias:
+// elas nao saem no PNG nem no time-lapse.
 static void flatten(u8 *flat)
 {
 	u32 *p = (u32 *)flat;
-	composeRect(p, NULL, true, 0, doc.n, 0, 0, CANVAS_W, CANVAS_H);
+	composeArt(p);
 	size_t n = (size_t)CANVAS_W * CANVAS_H;
 	for (size_t i = 0; i < n; i++) {
 		u32 c = p[i];

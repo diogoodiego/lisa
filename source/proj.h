@@ -23,6 +23,7 @@
 
 #define LK_RASTER  0
 #define LK_VECTOR  1
+#define LK_REF     2      // imagens de referencia; no arquivo vai como raster
 
 static void p_u16(u8 *d, u16 v) { d[0] = v; d[1] = v >> 8; }
 static void p_u32(u8 *d, u32 v) { d[0] = v; d[1] = v >> 8; d[2] = v >> 16; d[3] = v >> 24; }

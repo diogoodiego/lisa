@@ -9,7 +9,7 @@
 #define CL_STEP 36
 #define CL_MID  178
 #define CL_BAR  204
-#define CL_BTN  53
+#define CL_BTNS 7          // botoes da barra de baixo
 #define CL_SL_X 108       // barra de opacidade
 #define CL_SL_W 160
 
@@ -144,9 +144,10 @@ static void clBarInput(int b)
 	switch (b) {
 	case 0: clDid(opNew(LK_RASTER)); break;
 	case 1: clDid(opNew(LK_VECTOR)); break;
-	case 2: clDid(opDuplicate()); break;
-	case 3: clDid(opDelete()); break;
-	case 4:
+	case 2: menuOpen = false; refEnter(); break;
+	case 3: clDid(opDuplicate()); break;
+	case 4: clDid(opDelete()); break;
+	case 5:
 		busyDraw();
 		clDid(opMergeDown(&baked));
 		if (baked) lockWarn("Virou raster");
@@ -169,7 +170,7 @@ static void clSheetInput(int x, int y)
 		if (x >= 160) {
 			if (!active) lockWarn("Sem camada abaixo");
 			else         clDid(opToggle(active, LF_CLIP));
-		} else if (layer[active].kind == LK_VECTOR) {
+		} else if (layer[active].kind != LK_RASTER) {
 			lockWarn("S\xC3\xB3 em raster");
 		} else {
 			clDid(opToggle(active, LF_ALPHA));
@@ -187,11 +188,18 @@ static void clSheetInput(int x, int y)
 			clRename();
 		} else if (b == 1) {
 			clChange();
-			if (layerShut(active)) lockWarn(layer[active].hidden ? OP_HIDDEN : OP_LOCKED);
-			else layerWipe();
+			if (layer[active].kind == LK_REF) clDid(opRefClear(active));
+			else if (layerShut(active))       lockWarn(shutText(active));
+			else                              layerWipe();
 		} else if (b == 2) {
 			clChange();
-			clDid(opToggleKind());
+			if (layer[active].kind == LK_REF) {
+				clSheet = false;
+				menuOpen = false;
+				refEnter();
+			} else {
+				clDid(opToggleKind());
+			}
 		} else {
 			maskEdit = false;
 			clSheet = false;
@@ -224,7 +232,7 @@ static void layersInput(u32 kDown, u32 kHeld)
 	} else if (y < CL_TOP + CL_ROWS * CL_STEP) {
 		clListInput(x, y);
 	} else if (y >= CL_BAR) {
-		clBarInput(x / CL_BTN > 5 ? 5 : x / CL_BTN);
+		clBarInput(x * CL_BTNS / SCR_W);
 	} else if (y >= CL_MID) {
 		if (x < 52)       { clChange(); clDid(opMove(1)); }
 		else if (x < 100) { clChange(); clDid(opMove(-1)); }
@@ -299,7 +307,9 @@ static void clDrawList(C2D_TextBuf buf)
 		char s[64];
 		clLabel(li, s, sizeof s);
 		clText(buf, s, nx, y + 4, 0.45f, 218 - nx, L->hidden ? UI_MUTED : UI_TEXT);
-		size_t n = snprintf(s, sizeof s, "%s", L->kind == LK_VECTOR ? "vetor" : "raster");
+		size_t n = L->kind == LK_REF
+			? snprintf(s, sizeof s, "refer\xC3\xAAncia  %d", L->refs)
+			: snprintf(s, sizeof s, "%s", L->kind == LK_VECTOR ? "vetor" : "raster");
 		if (L->opacity != 255) n += snprintf(s + n, sizeof s - n, "  %d%%", L->opacity * 100 / 255);
 		if (L->blend)          n += snprintf(s + n, sizeof s - n, "  %s", clMode[L->blend]);
 		if (L->alphaLock)      snprintf(s + n, sizeof s - n, "  alfa");
@@ -323,18 +333,20 @@ static void clDrawList(C2D_TextBuf buf)
 	snprintf(s, sizeof s, "%d%%", layer[active].opacity * 100 / 255);
 	menuLabel(buf, s, CL_SL_X + CL_SL_W + 14, y - 7, UI_TEXT);
 
-	static const char *name[6] = { "Raster", "Vetor", "Duplicar", "Apagar", "Mesclar",
-	                               "Op\xC3\xA7\xC3\xB5" "es" };
-	static const u8 icon[6] = { IC_PLUS, IC_PLUS, IC_COPY, IC_TRASH, IC_LAYERS, IC_MENU };
+	static const char *name[CL_BTNS] = { "Raster", "Vetor", "Refer.", "Duplicar", "Apagar",
+	                                     "Mesclar", "Op\xC3\xA7\xC3\xB5" "es" };
+	static const u8 icon[CL_BTNS] = { IC_PLUS, IC_PLUS, IC_IMAGE, IC_COPY, IC_TRASH, IC_LAYERS, IC_MENU };
 	bool full = opFull();
-	const bool dim[6] = { full, full, full, doc.n == 1 || layer[active].locked, !active, false };
+	const bool dim[CL_BTNS] = { full, full, false, full, doc.n == 1 || layer[active].locked,
+	                            !active || layer[active].kind == LK_REF, false };
 	C2D_DrawRectSolid(0, CL_BAR, 0.958f, SCR_W, SCR_H - CL_BAR, UI_SURF);
-	for (int i = 0; i < 6; i++) {
+	const float step = (float)SCR_W / CL_BTNS;
+	for (int i = 0; i < CL_BTNS; i++) {
 		u32 fg = dim[i] ? UI_TRACK : UI_TEXT;
 		C2D_Text t;
-		float w = uiTextW(buf, &t, name[i], 0.38f);
-		uiIcon(icon[i], i * CL_BTN + (CL_BTN - 14) / 2, CL_BAR + 5, fg, 0.97f);
-		uiText(&t, i * CL_BTN + (CL_BTN - w) / 2, CL_BAR + 21, 0.97f, 0.38f, fg);
+		float w = uiTextW(buf, &t, name[i], 0.36f);
+		uiIcon(icon[i], i * step + (step - 14) / 2, CL_BAR + 5, fg, 0.97f);
+		uiText(&t, i * step + (step - w) / 2, CL_BAR + 21, 0.97f, 0.36f, fg);
 	}
 }
 
@@ -349,10 +361,11 @@ static void clDrawSheet(C2D_TextBuf buf)
 	for (int i = 0; i < BL_N; i++)
 		menuButton(buf, 2 + i % 4 * 79, 32 + i / 4 * 24, 77, 22, IC_NONE, clMode[i], i == L->blend, false);
 
-	menuButton(buf, 2, 132, 156, 24, IC_LOCK, "Bloquear alfa", L->alphaLock, L->kind == LK_VECTOR);
-	menuButton(buf, 162, 132, 156, 24, IC_DOWN, "Recorte", L->clip, !active);
+	bool pics = L->kind == LK_REF;
+	menuButton(buf, 2, 132, 156, 24, IC_LOCK, "Bloquear alfa", L->alphaLock, L->kind != LK_RASTER);
+	menuButton(buf, 162, 132, 156, 24, IC_DOWN, "Recorte", L->clip, !active || pics);
 	if (!L->mask) {
-		menuButton(buf, 2, 160, 316, 24, IC_PLUS, "Criar m\xC3\xA1scara", false, L->locked);
+		menuButton(buf, 2, 160, 316, 24, IC_PLUS, "Criar m\xC3\xA1scara", false, L->locked || pics);
 	} else {
 		menuButton(buf, 2, 160, 103, 24, IC_CHECK, "Aplicar", false, L->locked);
 		menuButton(buf, 108, 160, 103, 24, IC_LOOP, "Inverter", false, L->locked);
@@ -361,8 +374,12 @@ static void clDrawSheet(C2D_TextBuf buf)
 
 	bool shut = layerShut(active), vec = L->kind == LK_VECTOR;
 	menuButton(buf, 2, 190, 77, 48, IC_PENCIL, "Renomear", false, false);
-	menuButton(buf, 81, 190, 77, 48, IC_TRASH, "Limpar", false, shut);
-	menuButton(buf, 160, 190, 77, 48, vec ? IC_NODES : IC_PENCIL, vec ? "Vetor" : "Raster", false, shut);
+	menuButton(buf, 81, 190, 77, 48, IC_TRASH, "Limpar", false, L->locked || L->hidden);
+	if (pics)
+		menuButton(buf, 160, 190, 77, 48, IC_IMAGE, "Imagens", false, L->locked || L->hidden);
+	else
+		menuButton(buf, 160, 190, 77, 48, vec ? IC_NODES : IC_PENCIL, vec ? "Vetor" : "Raster",
+		           false, shut);
 	menuButton(buf, 239, 190, 79, 48, IC_LIST, "Elementos", false, !vec);
 }
 

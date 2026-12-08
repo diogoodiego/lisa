@@ -225,6 +225,7 @@ static void fileDelete(void)
 // Um quadro por acao, anexado a <nome>.tl: u32 tamanho + RGB565 em zlib.
 
 static int  tlCount;
+static u32  tlLast;          // o crc do ultimo quadro gravado
 static char tlOf[NAME_LEN + 1];
 
 static FILE *tlOpen(const char *name, const char *mode)
@@ -252,7 +253,16 @@ static void tlCapture(void)
 		tlCount = 0;
 		FILE *f = tlOpen(curName, "rb");
 		u8 h[4];
-		while (f && fread(h, 1, 4, f) == 4 && !fseek(f, g_u32(h), SEEK_CUR)) tlCount++;
+		long last = -1;
+		while (f && fread(h, 1, 4, f) == 4) {
+			long here = ftell(f) - 4;
+			if (fseek(f, g_u32(h), SEEK_CUR)) break;
+			last = here;
+			tlCount++;
+		}
+		tlLast = 0;
+		if (f && last >= 0 && !fseek(f, last, SEEK_SET) && tlRead(f))
+			tlLast = crc32(0, tlRaw, TL_RAW);
 		if (f) fclose(f);
 		snprintf(tlOf, sizeof tlOf, "%s", curName);
 	}
@@ -267,13 +277,20 @@ static void tlCapture(void)
 		tlRaw[i * 2] = c; tlRaw[i * 2 + 1] = c >> 8;
 	}
 	free(flat);
+	// criar, esconder ou mover a camada de referencia nao muda o filme
+	u32 sum = crc32(0, tlRaw, TL_RAW);
+	for (int i = 0; i < doc.n; i++)
+		if (layer[i].kind == LK_REF && sum == tlLast) return;
 	uLongf n = tlZCap;
 	if (compress2(tlZ, &n, tlRaw, TL_RAW, 1) != Z_OK) return;
 	FILE *f = tlOpen(curName, "ab");
 	if (!f) return;
 	u8 h[4];
 	p_u32(h, n);
-	if (fwrite(h, 1, 4, f) == 4 && fwrite(tlZ, 1, n, f) == n) tlCount++;
+	if (fwrite(h, 1, 4, f) == 4 && fwrite(tlZ, 1, n, f) == n) {
+		tlCount++;
+		tlLast = sum;
+	}
 	fclose(f);
 }
 

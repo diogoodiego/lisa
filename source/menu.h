@@ -72,6 +72,8 @@ static void setTool(int t)
 		dropper = false;
 		return;
 	}
+	// na camada de referencia o mover mexe nas imagens
+	if (t == TAB_MOVE && layer[active].kind == LK_REF) { refEnter(); return; }
 	if (t == curTool()) return;
 	dropper = false;
 	if (t == TAB_MOVE) {
@@ -163,7 +165,8 @@ static void menuLabel(C2D_TextBuf buf, const char *s, float x, float y, u32 c)
 static void menuShow(void)
 {
 	// o texto em ajuste esta nos pixels; camadas e arquivo pedem o caminho pronto
-	if (buildMode == BM_TEXT || menuTab == MT_LAYERS || menuTab == MT_FILE) buildLeave();
+	if (buildMode == BM_TEXT || buildMode == BM_REF || menuTab == MT_LAYERS || menuTab == MT_FILE)
+		buildLeave();
 	closeWindows();
 	menuOpen = true;
 	menuSlide = 0;

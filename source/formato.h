@@ -140,6 +140,95 @@ static void getGuides(const u8 *p, size_t len, Guides *g)
 	}
 }
 
+// Bloco REFS: quantas e, de cada uma, nome, tamanho da imagem, centro, escala,
+// giro e espelho.
+static size_t refsBytes(const Layer *L)
+{
+	size_t n = 1;
+	for (int i = 0; i < L->refs; i++) n += 1 + strlen(L->ref[i].pic->name) + 4 + 16 + 1;
+	return n;
+}
+
+static void putFloat(u8 *p, float f)
+{
+	u32 u;
+	memcpy(&u, &f, 4);
+	p_u32(p, u);
+}
+
+static float getFloat(const u8 *p)
+{
+	u32 u = g_u32(p);
+	float f;
+	memcpy(&f, &u, 4);
+	return f;
+}
+
+static void putRefs(u8 *p, const Layer *L)
+{
+	*p++ = L->refs;
+	for (int i = 0; i < L->refs; i++) {
+		const RefItem *it = &L->ref[i];
+		size_t n = strlen(it->pic->name);
+		*p++ = n;
+		memcpy(p, it->pic->name, n);
+		p += n;
+		p_u16(p, it->pic->w); p_u16(p + 2, it->pic->h);
+		putFloat(p + 4, it->x);
+		putFloat(p + 8, it->y);
+		putFloat(p + 12, it->scale);
+		putFloat(p + 16, it->angle);
+		p[20] = it->flip;
+		p += 21;
+	}
+}
+
+// O nome vira caminho no cartao: nada que saia da pasta do app.
+static bool refNameOk(const char *s)
+{
+	return s[0] && s[0] != '/' && !strstr(s, "..") && !strchr(s, ':') && !strchr(s, '\\');
+}
+
+// Transforma a camada raster `nl[at]` na de referencia que o bloco descreve,
+// abrindo as imagens. Uma ja aberta nas anteriores e dividida.
+static bool getRefs(const u8 *p, const u8 *end, Layer *nl, int at)
+{
+	Layer *L = &nl[at];
+	if (end - p < 1 || *p > REF_MAX || !layerSetKind(L, LK_REF)) return false;
+	int count = *p++;
+	for (int i = 0; i < count; i++) {
+		if (end - p < 1) return false;
+		size_t n = *p++;
+		if (n > REF_NAME || (size_t)(end - p) < n + 21) return false;
+		char name[REF_NAME + 1];
+		memcpy(name, p, n);
+		name[n] = 0;
+		p += n;
+		int w = g_u16(p), h = g_u16(p + 2);
+		float x = getFloat(p + 4), y = getFloat(p + 8);
+		float scale = getFloat(p + 12), angle = getFloat(p + 16);
+		u8 flip = p[20] & 1;
+		p += 21;
+		if (!refNameOk(name) || !w || !h || w > 4096 || h > 4096 ||
+		    !(x > -8000 && x < 8000 && y > -8000 && y < 8000) ||
+		    !(scale > 0 && scale <= REF_SCALE_MAX * 8) || !(angle > -100 && angle < 100)) return false;
+
+		RefPic *pic = NULL;
+		for (int a = 0; a <= at && !pic; a++)
+			for (int k = 0; k < nl[a].refs && !pic; k++)
+				if (!strcmp(nl[a].ref[k].pic->name, name)) pic = nl[a].ref[k].pic;
+		if (pic) pic->uses++;
+		else     pic = refPicOpen(name, w, h);
+		if (!pic) return false;
+		RefItem *it = &L->ref[L->refs++];
+		it->pic = pic;
+		it->x = x; it->y = y; it->angle = angle; it->flip = flip;
+		// o arquivo trocado por outro de tamanho diferente ocupa o mesmo lugar
+		it->scale = pic->w == w ? scale : scale * w / pic->w;
+	}
+	return true;
+}
+
 // O documento aberto em v2 (malloc), com `act` como camada ativa.
 static u8 *docSerialize(int act, size_t *lenOut)
 {
@@ -168,6 +257,7 @@ static u8 *docSerialize(int act, size_t *lenOut)
 		len += 8 + 5 + strlen(layer[i].name);
 		len += 8 + (layer[i].kind == LK_VECTOR ? pathsBytes(&layer[i]) : pix);
 		if (layer[i].mask) len += 8 + pix / 4;
+		if (layer[i].kind == LK_REF) len += 8 + refsBytes(&layer[i]);
 	}
 
 	u8 *raw = (u8 *)malloc(len);
@@ -200,7 +290,9 @@ static u8 *docSerialize(int act, size_t *lenOut)
 		const Layer *L = &layer[i];
 		size_t nl = strlen(L->name);
 		putTag(&p, "LAYR", 5 + nl);
-		*p++ = L->kind;
+		// a de referencia vai como raster vazia mais o bloco REFS: um app antigo
+		// abre o desenho, so sem as imagens
+		*p++ = L->kind == LK_REF ? LK_RASTER : L->kind;
 		*p++ = layerFlags(L);
 		*p++ = L->opacity;
 		*p++ = L->blend;
@@ -215,8 +307,14 @@ static u8 *docSerialize(int act, size_t *lenOut)
 		}
 		if (L->kind != LK_VECTOR) {
 			putTag(&p, "PIXL", pix);
-			memcpy(p, L->px, pix);
+			if (L->kind == LK_REF) memset(p, 0, pix);
+			else                   memcpy(p, L->px, pix);
 			p += pix;
+			if (L->kind == LK_REF) {
+				putTag(&p, "REFS", refsBytes(L));
+				putRefs(p, L);
+				p += refsBytes(L);
+			}
 			continue;
 		}
 		putTag(&p, "PATH", pathsBytes(L));
@@ -335,6 +433,9 @@ static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int
 				if (d[2 + k] > *brushes) return false;
 				nl[n - 1].path[k].brush = d[2 + k];
 			}
+		} else if (!memcmp(tag, "REFS", 4)) {
+			if (!n || !filled || nl[n - 1].kind != LK_RASTER || !getRefs(d, d + len, nl, n - 1))
+				return false;
 		} else if (!memcmp(tag, "PIXL", 4)) {
 			if (filled || nl[n - 1].kind != LK_RASTER || len != pix) return false;
 			memcpy(nl[n - 1].px, d, pix);
@@ -417,7 +518,9 @@ static bool docParse(const u8 *raw, size_t len, const ProjHdr *h)
 		for (int i = 0; i < LAYER_MAX; i++) layerFree(&nl[i]);
 		return false;
 	}
-	for (int i = 0; i < doc.n; i++)
+	for (int i = 0; i < doc.n; i++) {
 		if (layer[i].kind == LK_VECTOR) bakeLayer(i);
+		if (layer[i].kind == LK_REF)    refBake(i, true);
+	}
 	return true;
 }
