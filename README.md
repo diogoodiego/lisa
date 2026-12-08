@@ -35,7 +35,8 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
   tirar, cruzar, borda suave, expandir e contrair
 - Transformação de pixels: mover, escalar, girar, espelhar, distorcer, deformar
   e liquify
-- Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro
+- Zoom contínuo até 8× pelo Circle Pad, com a tela de cima mostrando o canvas inteiro;
+  os traços vetoriais continuam nítidos com qualquer pincel
 - Tela inicial para criar, abrir, duplicar, renomear e apagar desenhos
 - Time-lapse de cada desenho
 - Camada de referência: até 8 imagens (PNG ou JPG) no canvas, que se movem,
@@ -211,6 +212,18 @@ amostras, para tremor fino).
 Enquanto a caneta aperta o canvas, um anel mostra a espessura do traço no
 tamanho em que ele sai (acompanha o zoom). Na camada vetorial, a Borracha apaga
 o caminho tocado.
+
+### Zoom
+
+Com zoom, o que está em camada vetorial é redesenhado das curvas na resolução da
+tela, com o pincel, a opacidade, a máscara e o modo de cada camada. A imagem
+nítida sai assim que a vista para. Enquanto ela anda, aparece uma versão rápida,
+em que traços com textura ou transparência ficam em pixels. Enquanto a caneta
+desenha, só o traço novo aparece em pixels.
+
+Continuam na resolução do canvas as camadas raster, as imagens de referência, o
+grão dos pincéis (a borda fica nítida e a textura cresce junto) e o PNG
+exportado.
 
 ### Pincéis
 

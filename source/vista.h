@@ -6,7 +6,11 @@
 // desenho inteiro sobre o papel, recomposto no retangulo que mudou.
 //
 // Com zoom, as camadas vetoriais continuam desenhadas das curvas e os trechos
-// raster entre elas ganham textura propria.
+// raster entre elas ganham textura propria. Isso so representa o traco cheio, e
+// serve enquanto a vista anda; parada, a janela inteira e redesenhada na
+// resolucao da tela (nitido.h), com qualquer pincel, opacidade ou modo. Enquanto
+// se desenha por cima, a imagem nitida fica e so os pixels que mudaram vao sobre
+// ela, na resolucao do canvas.
 //
 // As miniaturas da tela de cima vem de um atlas: uma celula por camada e
 // outra por mascara.
@@ -15,8 +19,10 @@
 
 #pragma once
 
-#define VT_MAX     13
+#define VT_MAX     15
 #define VT_FLOAT   12        // o que flutua numa transformacao
+#define VT_SHARP   13        // a vista ampliada em alta definicao
+#define VT_CHANGED 14        // o que mudou depois dela
 #define VT_ACTIVE  0
 #define VT_BELOW   1
 #define VT_ABOVE   2
@@ -50,6 +56,18 @@ static Tex3DS_SubTexture thumbSub[2 * LAYER_MAX];   // camadas, depois mascaras
 
 static void vistaInvalidate(void) { viewDirty = true; }
 
+static Sharp sharp;
+static bool  sharpShow, sharpBusy;      // na textura; sendo feita
+static bool  sharpStale, sharpMoved;    // o desenho mudou; a diferenca tambem
+static u32  *sharpSeen;                 // a composicao de quando ela foi feita
+static int   sharpWait;                 // quadros parados
+
+static void sharpDrop(void)
+{
+	sharpShow = sharpBusy = sharpStale = sharpMoved = false;
+	sharpWait = 0;
+}
+
 // A tela que esta sendo desenhada, e o que vai logo acima da parte viva (a
 // previa de uma transformacao).
 static C3D_RenderTarget *vistaScene;
@@ -70,6 +88,9 @@ static void vistaFini(void)
 	if (stage) linearFree(stage);
 	free(compBuf);
 	free(liveBuf);
+	free(sharp.out); free(sharp.tmp); free(sharp.base); free(sharpSeen);
+	sharp.out = sharp.tmp = sharp.base = sharpSeen = NULL;
+	sharpDrop();
 	stage = NULL; compBuf = liveBuf = NULL;
 	vtW = vtH = 0;
 }
@@ -237,6 +258,11 @@ static void thumbRefresh(void)
 static void vistaSync(bool zoomed, bool thumbs)
 {
 	if (!vistaSetup(CANVAS_W, CANVAS_H)) return;
+	if (viewDirty || dirtyX1 > dirtyX0) {                // o desenho mudou
+		sharpStale = sharpMoved = sharpShow;
+		sharpBusy = false;
+		sharpWait = 0;
+	}
 	if (viewDirty) { viewBuild(); viewDirty = false; zoomDirty = true; }
 	if (zoomed && zoomDirty) { zoomBuild(); zoomDirty = false; }
 	if (vtGet(VT_ACTIVE)) {
@@ -272,11 +298,81 @@ static void vistaDraw(float x, float y, float z, float s)
 	}
 }
 
+static bool sharpBuffers(void)
+{
+	size_t n = (size_t)CANVAS_W * CANVAS_H * 4;
+	if (!sharp.out)  sharp.out = (u32 *)malloc(n);
+	if (!sharp.tmp)  sharp.tmp = (u32 *)malloc(n);
+	if (!sharp.base) sharp.base = (u32 *)malloc(n);
+	if (!sharpSeen)  sharpSeen = (u32 *)malloc(n);
+	return sharp.out && sharp.tmp && sharp.base && sharpSeen && vtGet(VT_SHARP) && vtGet(VT_CHANGED);
+}
+
+// A composicao na resolucao do canvas, so do que a janela mostra.
+static void sharpCompose(u32 *dst)
+{
+	int x1 = (int)ceilf(vx + SCR_W / vz), y1 = (int)ceilf(vy + SCR_H / vz);
+	composeRect(dst, NULL, true, 0, doc.n, (int)vx, (int)vy,
+	            x1 < CANVAS_W ? x1 : CANVAS_W, y1 < CANVAS_H ? y1 : CANVAS_H);
+}
+
+// Os pixels da janela que ja nao sao os da imagem nitida, opacos; o resto, vazio.
+static void sharpChanged(void)
+{
+	size_t n = (size_t)CANVAS_W * CANVAS_H;
+	memset(sharp.tmp, 0, n * 4);
+	sharpCompose(sharp.tmp);
+	int x1 = (int)ceilf(vx + SCR_W / vz), y1 = (int)ceilf(vy + SCR_H / vz);
+	for (int y = (int)vy; y < y1 && y < CANVAS_H; y++)
+		for (int x = (int)vx; x < x1 && x < CANVAS_W; x++) {
+			size_t k = (size_t)y * CANVAS_W + x;
+			if (sharp.tmp[k] == sharpSeen[k]) sharp.tmp[k] = 0;
+		}
+	vistaUpload(&vtTex[VT_CHANGED], sharp.tmp);
+}
+
+// A cada quadro, depois de vistaSync. `usable` falso quando ha algo flutuando
+// sobre o canvas; com `may` (caneta parada) avanca a imagem nitida por ate
+// 10 ms. true quando ela fica pronta e a tela precisa ser redesenhada.
+static bool vistaSharp(bool usable, bool may)
+{
+	// so vale quando a janela e do tamanho do canvas, que e o caso de hoje
+	if (!usable || vz <= 1 || CANVAS_W != SCR_W || CANVAS_H != SCR_H) { sharpDrop(); return false; }
+	if (sharp.x != vx || sharp.y != vy || sharp.s != vz) {
+		sharpDrop();
+		sharp.x = vx; sharp.y = vy; sharp.s = vz;
+	}
+	if (sharpMoved) {
+		sharpMoved = false;
+		sharpChanged();
+	}
+	if (!may || (sharpShow && !sharpStale)) return false;
+	if (sharpWait < 4) { sharpWait++; return false; }     // a vista ainda pode andar
+	if (!sharpBusy) {
+		if (!sharpWanted() || !sharpBuffers()) { sharpDrop(); return false; }
+		sharpStart(&sharp, vx, vy, vz);
+		sharpBusy = true;
+	}
+	u64 t0 = svcGetSystemTick();
+	while (!sharpStep(&sharp))
+		if (svcGetSystemTick() - t0 > SYSCLOCK_ARM11 / 100) return false;
+	vistaUpload(&vtTex[VT_SHARP], sharp.out);
+	sharpCompose(sharpSeen);
+	sharpBusy = sharpStale = false;
+	sharpShow = true;
+	return true;
+}
+
 // A tela de baixo, na vista (vx, vy, vz). Durante o traco a ativa e sempre o
 // bitmap, que e onde o traco cru esta.
 static void vistaDrawCanvas(bool stroke)
 {
 	bool zoomed = vz > 1;
+	if (zoomed && sharpShow) {                      // ja composta, 1:1 com a tela
+		C2D_DrawImageAt(vtImg[VT_SHARP], 0, 0, 0.1f, NULL, 1, 1);
+		if (sharpStale) C2D_DrawImageAt(vtImg[VT_CHANGED], -vx * vz, -vy * vz, 0.11f, NULL, vz, vz);
+		return;
+	}
 	const ViewItem *it = zoomed && zoomN ? zoomView : view;
 	int n = zoomed && zoomN ? zoomN : viewN;
 	for (int k = 0; k < n; k++) {

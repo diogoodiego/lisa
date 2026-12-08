@@ -48,6 +48,13 @@ static int   maskSlot, stampR;       // a mascara da vez e a meia largura dela
 static u32 stampRGB;                 // cor e forca da estampa da vez
 static int stampA;
 
+// Assar uma janela ampliada do canvas (a vista com zoom): o traco e calculado em
+// pixels do canvas, como sempre, e so o que cai na tela sai na resolucao dela.
+// O pixel (x, y) da janela e o ponto (zoomX + x / zoomS, zoomY + y / zoomS).
+static bool  zoomOn;
+static float zoomX, zoomY, zoomS = 1;
+static u32  *zoomOut;                // onde pintar, no lugar da camada
+
 // A simetria do que se esta pintando: cada estampa sai tambem em paintSym[k].
 // Assar a camada vetorial acontece com ela desligada (as copias sao caminhos).
 static Aff paintSym[SYM_MAX];
@@ -178,6 +185,7 @@ static inline u32 paintPixel(u32 d, u32 a)
 		             ((stampRGB & 0xFF) * a + ((d >> 8) & 0xFF) * ia) / 255, da);
 	}
 	if (eraser) return (d & ~0xFFu) | (da * ia / 255);
+	if (a == 255) return (stampRGB << 8) | 0xFF;      // sem as divisoes de baixo
 	u32 keep = da * ia / 255, out = a + keep;
 	if (!out) return d;
 	u8 sr = stampRGB >> 16, sg = stampRGB >> 8, sb = stampRGB;
@@ -193,9 +201,22 @@ static const u8 *selFor(int li, bool onMask)
 }
 
 // O quanto o grao do papel deixa passar em (x, y).
+static u32 grainZoomed(int x, int y)
+{
+	int   w = curGrain->w, h = curGrain->h;
+	float u = zoomX + (x + 0.5f) / zoomS - 0.5f + w, v = zoomY + (y + 0.5f) / zoomS - 0.5f + h;
+	int   u0 = (int)u, v0 = (int)v;
+	float fu = u - u0, fv = v - v0;
+	const u8 *top = curGrain->px + (v0 % h) * w, *bot = curGrain->px + ((v0 + 1) % h) * w;
+	float a = top[u0 % w] * (1 - fu) + top[(u0 + 1) % w] * fu;
+	float b = bot[u0 % w] * (1 - fu) + bot[(u0 + 1) % w] * fu;
+	return (u32)(a * (1 - fv) + b * fv + 0.5f);
+}
+
 static inline u32 grainAt(int x, int y)
 {
-	u32 g = curGrain->px[(y % curGrain->h) * curGrain->w + x % curGrain->w];
+	u32 g = zoomOn ? grainZoomed(x, y)
+	               : curGrain->px[(y % curGrain->h) * curGrain->w + x % curGrain->w];
 	return 255 - paintBrush->grainDepth * (255 - g) / 100;
 }
 
@@ -398,6 +419,171 @@ static u32 jitterColor(u32 rgb)
 	return hsv2rgb(h, s, fminf(fmaxf(v, 0), 1));
 }
 
+// ------------------------------------------------------------- ampliado
+//
+// A borda de um pincel duro e uma linha no meio do degrade dele, com um pixel de
+// tela de suavizacao: nitida em qualquer zoom. Um pincel macio continua macio.
+
+static bool zoomCrisp(void) { return paintBrush->hardness >= 40; }
+
+// O raio que se ve de um pincel duro de raio r (o mesmo 0.85 das curvas e do SVG).
+static float zoomEdge(float r)
+{
+	return paintBrush->hardness > 65 ? fmaxf(r - 0.4f, r * 0.85f) : r * 0.85f;
+}
+
+// A cobertura (0 a 1) de uma ponta redonda de raio r (canvas) a d px de tela.
+static inline float zoomRound(float d, float r, bool crisp)
+{
+	if (crisp) {
+		float a = zoomEdge(r) * zoomS - d + 0.5f;
+		return a <= 0 ? 0 : a >= 1 ? 1 : a;
+	}
+	float out = r * zoomS, in = out * paintBrush->hardness / 100.0f;
+	return d <= in ? 1 : d >= out ? 0 : 1 - (d - in) / (out - in);
+}
+
+// Nada do que o traco ainda ponha aumenta este pixel: da para pular a conta. As
+// estampas se sobrepoem quase inteiras, entao isso e a maior parte do trabalho.
+static inline bool zoomFull(size_t i, bool adds)
+{
+	return !adds && strokeCov[i] >= stampA;
+}
+
+static bool zoomBox(float cx, float cy, float half, int *x0, int *y0, int *x1, int *y1)
+{
+	*x0 = cx - half > 0 ? (int)(cx - half) : 0;
+	*y0 = cy - half > 0 ? (int)(cy - half) : 0;
+	*x1 = cx + half < CANVAS_W ? (int)ceilf(cx + half) : CANVAS_W;
+	*y1 = cy + half < CANVAS_H ? (int)ceilf(cy + half) : CANVAS_H;
+	return *x0 < *x1 && *y0 < *y1;
+}
+
+// Uma estampa centrada em (cx, cy) da janela, com raio r do canvas.
+static void zoomStamp(float cx, float cy, float r, float deg)
+{
+	int   shape = maskShape();
+	float R = r * zoomS, half = (shape == BS_ROUND ? R : R * 1.4143f) + 1;
+	int   x0, y0, x1, y1;
+	if (!zoomBox(cx, cy, half, &x0, &y0, &x1, &y1)) return;
+	if (boxX1 <= boxX0) { boxX0 = x0; boxY0 = y0; boxX1 = x1; boxY1 = y1; }
+	if (x0 < boxX0) boxX0 = x0;
+	if (y0 < boxY0) boxY0 = y0;
+	if (x1 > boxX1) boxX1 = x1;
+	if (y1 > boxY1) boxY1 = y1;
+
+	if (shape != BS_ROUND && paintBrush->rot != BR_FIXED)
+		deg = lrintf(deg * ROT_N / 360.0f) * (360.0f / ROT_N);
+	else
+		deg = paintBrush->angle;
+	float co = cosf(deg * 0.01745329f), si = sinf(deg * 0.01745329f);
+	float inner = fminf(paintBrush->hardness / 100.0f, fmaxf(0, 1 - 0.8f / R));
+	bool  crisp = zoomCrisp(), adds = !stroking || paintBrush->buildUp;
+	for (int y = y0; y < y1; y++) {
+		float dy = y + 0.5f - cy;
+		for (int x = x0; x < x1; x++) {
+			if (zoomFull((size_t)y * CANVAS_W + x, adds)) continue;
+			float dx = x + 0.5f - cx;
+			u32 m;
+			if (shape == BS_ROUND) {
+				m = (u32)(zoomRound(sqrtf(dx * dx + dy * dy), r, crisp) * 255 + 0.5f);
+			} else {
+				float u = (dx * co + dy * si) / R, v = (dy * co - dx * si) / R;
+				if (shape == BS_SQUARE)    m = maskLevel(fmaxf(fabsf(u), fabsf(v)), inner);
+				else if (shape == BS_FLAT) m = maskLevel(sqrtf(u * u + v * v / 0.09f), inner);
+				else m = fabsf(u) > 1 || fabsf(v) > 1 ? 0 : tipSample(curTip, u, v);
+			}
+			u32 a = m * stampA / 255;
+			if (a) plot(x, y, a);
+		}
+	}
+}
+
+// Um trecho de traco liso, em coordenadas da janela, com o raio (do canvas) indo
+// de r0 a r1. Sem estampas: a borda sai sem os dentes do espacamento.
+static void zoomCapsule(float ax, float ay, float r0, float bx, float by, float r1)
+{
+	float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+	float big = r0 > r1 ? r0 : r1;
+	bool  crisp = zoomCrisp(), adds = !stroking || paintBrush->buildUp;
+	// ate onde a ponta pinta, e o retangulo do trecho
+	float reach = crisp ? zoomEdge(big) * zoomS + 0.5f : big * zoomS;
+	float left = fminf(ax, bx), right = fmaxf(ax, bx), top = fminf(ay, by), low = fmaxf(ay, by);
+	if (right + reach <= 0 || left - reach >= CANVAS_W) return;
+	int y0 = top - reach > 0 ? (int)(top - reach) : 0;
+	int y1 = low + reach < CANVAS_H ? (int)ceilf(low + reach) : CANVAS_H;
+	float most = reach * reach;
+	// mais perto que isto a cobertura e cheia, sem precisar da raiz
+	float core = crisp ? zoomEdge(fminf(r0, r1)) * zoomS - 0.5f : 0;
+	float core2 = core > 0 ? core * core : -1;
+	for (int y = y0; y < y1; y++) {
+		float row = y + 0.5f, off = row < top ? top - row : row > low ? row - low : 0;
+		if (off >= reach) continue;
+		float half = sqrtf(most - off * off);        // o quanto alcanca nesta linha
+		int x0 = left - half > 0 ? (int)(left - half) : 0;
+		int x1 = right + half < CANVAS_W ? (int)ceilf(right + half) : CANVAS_W;
+		for (int x = x0; x < x1; x++) {
+			if (zoomFull((size_t)y * CANVAS_W + x, adds)) continue;
+			float px = x + 0.5f - ax, py = y + 0.5f - ay;
+			float t = len2 > 0 ? (px * dx + py * dy) / len2 : 0;
+			t = t < 0 ? 0 : t > 1 ? 1 : t;
+			float ex = px - dx * t, ey = py - dy * t, d2 = ex * ex + ey * ey;
+			if (d2 >= most) continue;
+			u32 a = d2 <= core2 ? stampA
+			      : (u32)(zoomRound(sqrtf(d2), r0 + (r1 - r0) * t, crisp) * stampA + 0.5f);
+			if (a) plot(x, y, a);
+		}
+	}
+}
+
+// Redondo, sem nada que mude de uma estampa para outra: vale desenhar liso.
+static bool zoomSmooth(const Brush *b)
+{
+	return b->shape == BS_ROUND && !b->scatter && !b->hueJitter && !b->valJitter &&
+	       !b->buildUp && !b->wetEdge && b->spacing <= 40;
+}
+
+// O raio a `d` px do inicio, com as pontas afinadas. Sem arredondar em quartos
+// de pixel, que ampliados viram degraus.
+static float zoomRadius(float r, float d)
+{
+	const Brush *b = paintBrush;
+	if (b->taperIn && d < b->taperIn) r *= 0.15f + 0.85f * d / b->taperIn;
+	if (b->taperOut && strokeTotal >= 0 && strokeTotal - d < b->taperOut)
+		r *= 0.15f + 0.85f * fmaxf(strokeTotal - d, 0) / b->taperOut;
+	return r < 0.75f ? 0.75f : r > MAX_R ? MAX_R : r;
+}
+
+#define ZOOM_FINE 3          // trechos a mais por curva, para nao facetar
+#define ZOOM_STEP 6.0f       // px de tela; mais curto que isso nao muda o que se ve
+
+static void zoomContour(const Path *q)
+{
+	bool  taper = pathVariable(q);
+	float ax, ay, d = 0;
+	bezierPoint(&q->n[0], &q->n[1], 0.0f, &ax, &ay);
+	stampRGB = brushRGB;
+	stampA = opacity * paintBrush->flow / 100;
+	float r0 = zoomRadius(taper ? nodeWidth(q, 0) * 0.5f : brushR, 0);
+	float least = ZOOM_STEP / zoomS, px = ax, py = ay;
+	for (int s = 0; s < pathSegs(q); s++) {
+		const Node *na = &q->n[s], *nb = &q->n[(s + 1) % q->count];
+		float wa = nodeWidth(q, s), wb = nodeWidth(q, (s + 1) % q->count);
+		int st = bezierSteps(na, nb) * ZOOM_FINE;
+		for (int k = 1; k <= st; k++) {
+			float bx, by;
+			bezierPoint(na, nb, (float)k / st, &bx, &by);
+			d += sqrtf((bx - px) * (bx - px) + (by - py) * (by - py));
+			px = bx; py = by;
+			if (k < st && (bx - ax) * (bx - ax) + (by - ay) * (by - ay) < least * least) continue;
+			float r1 = zoomRadius(taper ? (wa + (wb - wa) * k / st) * 0.5f : brushR, d);
+			zoomCapsule((ax - zoomX) * zoomS, (ay - zoomY) * zoomS, r0,
+			            (bx - zoomX) * zoomS, (by - zoomY) * zoomS, r1);
+			ax = bx; ay = by; r0 = r1;
+		}
+	}
+}
+
 // Uma estampa do traco, com tudo o que o pincel faz variar.
 static void strokeStamp(float x, float y, float r, float speed, bool floorPos)
 {
@@ -427,6 +613,10 @@ static void strokeStamp(float x, float y, float r, float speed, bool floorPos)
 			d = atan2f(m->c * c + m->d * s, m->a * c + m->b * s) * 57.29578f;
 		}
 		symCopy = k;
+		if (zoomOn) {
+			zoomStamp((px - zoomX) * zoomS, (py - zoomY) * zoomS, r, d);
+			continue;
+		}
 		maskSelect(r, d);
 		// a primeira arredonda como sempre (para zero), para nada antigo mudar
 		int cx = k ? (int)floorf(px + 0.5f) : floorPos ? (int)px : (int)(px + 0.5f);
@@ -486,7 +676,7 @@ static void segmentTaper(float x0, float y0, float x1, float y1, float wa, float
 // Escurece a faixa onde a cobertura do traco cai: a borda da aquarela.
 static void wetEdge(void)
 {
-	int w = CANVAS_W;
+	int w = CANVAS_W, e = zoomOn ? (int)(2 * zoomS + 0.5f) : 2;
 	stampRGB = brushRGB;
 	for (int y = boxY0; y < boxY1; y++) {
 		for (int x = boxX0; x < boxX1; x++) {
@@ -494,10 +684,10 @@ static void wetEdge(void)
 			int c = strokeCov[i];
 			if (!c) continue;
 			int low = c, v;
-			if (x >= 2             && (v = strokeCov[i - 2]) < low)     low = v;
-			if (x + 2 < w          && (v = strokeCov[i + 2]) < low)     low = v;
-			if (y >= 2             && (v = strokeCov[i - 2 * w]) < low) low = v;
-			if (y + 2 < CANVAS_H   && (v = strokeCov[i + 2 * w]) < low) low = v;
+			if (x >= e           && (v = strokeCov[i - e]) < low)     low = v;
+			if (x + e < w        && (v = strokeCov[i + e]) < low)     low = v;
+			if (y >= e           && (v = strokeCov[i - e * w]) < low) low = v;
+			if (y + e < CANVAS_H && (v = strokeCov[i + e * w]) < low) low = v;
 			// a ondulacao entre uma estampa e outra nao e borda
 			int drop = c - low - c / 8;
 			if (drop <= 0) continue;
@@ -629,6 +819,10 @@ static void runCover(const Path *p, int len, u32 *mark, bool soft)
 {
 	int nc = runFlatten(p, len), w = CANVAS_W < COVER_W ? CANVAS_W : COVER_W;
 	if (!nc) return;
+	for (int i = 0; zoomOn && i < polyEnd[nc - 1]; i++) {
+		polyX[i] = (polyX[i] - zoomX) * zoomS;
+		polyY[i] = (polyY[i] - zoomY) * zoomS;
+	}
 	float lo = polyY[0], hi = polyY[0];
 	for (int i = 1; i < polyEnd[nc - 1]; i++) { lo = fminf(lo, polyY[i]); hi = fmaxf(hi, polyY[i]); }
 	int y0 = lo > 0 ? (int)lo : 0, y1 = hi < CANVAS_H - 1 ? (int)hi + 1 : CANVAS_H;
@@ -671,7 +865,8 @@ static void bakeFill(const Path *p, int len)
 			q = copy;
 		}
 		int n = k ? made : len;
-		if (n && (p->style & PS_NOLINE))   runCover(q, n, bakeMark, true);
+		if (n && zoomOn)                   runCover(q, n, bakeMark, true);
+		else if (n && (p->style & PS_NOLINE)) runCover(q, n, bakeMark, true);
 		else if (n > 1 || (n && p->style)) runCover(q, n, bakeMark, false);
 		else if (n)                        pathFillPixels(q, bakeMark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
 		while (made) pathFree(&copy[--made]);
@@ -701,7 +896,7 @@ static void bakeRunWith(int li, const Path *p, int len, u8 *m, const Brush *b)
 	brushRGB = p->rgba & 0xFFFFFF;
 	opacity  = 255 - (p->rgba >> 24);
 	eraser   = false;
-	canvas   = layer[li].px;
+	canvas   = zoomOn ? zoomOut : layer[li].px;
 	smudging = false;
 	buildMask(brushR);
 
@@ -713,11 +908,11 @@ static void bakeRunWith(int li, const Path *p, int len, u8 *m, const Brush *b)
 	stroking = false;
 	// contorno e preenchimento contam uma vez; com selecao, a borda suave dela
 	// tambem nao pode somar
-	if (opacity < 255 || paintSel || !brushIsPlain(b) || paintSymN > 1) strokeBegin();
+	if (opacity < 255 || paintSel || !brushIsPlain(b) || paintSymN > 1 || zoomOn) strokeBegin();
 	if (p->closed && p->filled) {
 		stampRGB = brushRGB;
 		bakeFill(p, len);
-		bool soft = p->style & PS_NOLINE;
+		bool soft = (p->style & PS_NOLINE) || zoomOn;
 		for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
 			if (bakeMark[i])
 				plot(i % CANVAS_W, i / CANVAS_W, soft ? opacity * bakeMark[i] / 255 : opacity);
@@ -729,6 +924,10 @@ static void bakeRunWith(int li, const Path *p, int len, u8 *m, const Brush *b)
 		if (c) {
 			bezierPoint(&q->n[0], &q->n[1], 0.0f, &ax, &ay);
 			strokeReset(ax, ay);
+		}
+		if (zoomOn && zoomSmooth(b)) {
+			zoomContour(q);
+			continue;
 		}
 		bool  taper = pathVariable(q);
 		float r0 = taper ? taperRadius(nodeWidth(q, 0)) : (float)brushR;
@@ -772,6 +971,22 @@ static inline void bakePath(int li, const Path *p, u8 *m)
 static void bakeRun(int li, const Path *p, int len, u8 *m)
 {
 	bakeRunWith(li, p, len, m, pathBrush(p));
+}
+
+// A figura vista pela janela (x, y) com escala s, sobre `out`, do tamanho do
+// canvas. Nao mexe na camada nem marca nada como mudado. Fora de um traco.
+static void bakeRunZoomed(int li, const Path *p, int len, u32 *out, float x, float y, float s)
+{
+	int d0 = dirtyX0, d1 = dirtyY0, d2 = dirtyX1, d3 = dirtyY1, sym = paintSymN;
+	zoomOn = true;
+	zoomOut = out;
+	zoomX = x; zoomY = y; zoomS = s;
+	paintSymN = 1;
+	bakeRun(li, p, len, NULL);
+	paintSymN = sym;
+	zoomOn = false;
+	zoomS = 1;
+	dirtyX0 = d0; dirtyY0 = d1; dirtyX1 = d2; dirtyY1 = d3;
 }
 
 // --------------------------------------------------- pintar fora do canvas

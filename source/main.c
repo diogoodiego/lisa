@@ -1401,6 +1401,7 @@ static void smoothSet(int n)
 
 static bool menuOpen;
 
+#include "nitido.h"
 #include "vista.h"
 #include "home.h"
 #include "elementos.h"
@@ -1965,6 +1966,10 @@ int main(void)
 
 		vistaSync(!atHome && vz > 1,
 		          !atHome && !(hidKeysHeld() & KEY_TOUCH) && !drag && !grabbed && !padHeld);
+		// o texto em ajuste esta nos pixels, ainda nao nas curvas
+		if (!atHome && vistaSharp(!xfMode, !(hidKeysHeld() & KEY_TOUCH) && !menuOpen && !picker &&
+		                                   !brushScreen && !elemOpen && buildMode != BM_TEXT))
+			busyShown = true;
 		if (!atHome) brushSync();
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);

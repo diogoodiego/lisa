@@ -1121,6 +1121,7 @@ static void testLiquify(void)
 #include "teste-pincel.h"
 #include "teste-construcao.h"
 #include "teste-referencia.h"
+#include "teste-nitido.h"
 
 int main(void)
 {
@@ -1151,6 +1152,7 @@ int main(void)
 	testPincel();
 	testConstrucao();
 	testReferencia();
+	testNitido();
 	testLimits();
 
 	// solta tudo, para o LeakSanitizer valer
