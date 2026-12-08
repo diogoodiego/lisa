@@ -55,6 +55,8 @@ static void docReset(void)
 	undoClear();
 	selMode = nodeMode = drag = rot = picker = eraser = dropper = stroking = shapeWin = false;
 	areaLeave();
+	bucketLeave();
+	brushClose();
 	fromShape = false;
 	moveFrom = -1;
 	selPath = nodeIdx = rz = pickSel = retap = -1;

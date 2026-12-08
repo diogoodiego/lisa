@@ -1,0 +1,5 @@
+nome=Aerógrafo duro
+dureza=65
+espacamento=12
+fluxo=22
+acumula=1

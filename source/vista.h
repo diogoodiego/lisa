@@ -167,7 +167,8 @@ static void viewBuild(void)
 static bool curvesLayer(int i)
 {
 	return layer[i].kind == LK_VECTOR && layerSeen(i) && layer[i].opacity == 255 &&
-	       !layer[i].mask && !layer[i].blend && clipBase(i) < 0 && !translucent(i);
+	       !layer[i].mask && !layer[i].blend && clipBase(i) < 0 && !translucent(i) &&
+	       !layerTextured(&layer[i]);
 }
 
 // A vista ampliada. Fica vazia quando a comum ja serve (nenhuma camada de

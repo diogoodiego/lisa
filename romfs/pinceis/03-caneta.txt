@@ -1,0 +1,3 @@
+nome=Caneta técnica
+dureza=90
+espacamento=10

@@ -9,7 +9,7 @@ static bool swallow;     // o toque ja consumido nao chega ao canvas
 
 static int curTool(void)
 {
-	if (areaMode) return -1;               // a selecao nao e uma das quatro abas
+	if (areaMode || bucketMode) return -1; // selecao e balde nao sao abas
 	if (selMode || nodeMode) return TAB_MOVE;
 	return tool ? TAB_SHAPES : eraser ? TAB_ERASE : TAB_PEN;
 }
@@ -20,6 +20,8 @@ static void closeWindows(void)
 {
 	xformFinish();
 	areaCancelGesture();
+	bucketCancel();
+	brushClose();
 	menuOpen = shapeWin = false;
 	if (picker) {
 		picker = false;
@@ -58,6 +60,7 @@ static void setTool(int t)
 	bool back = fromShape && selMode && tool;
 	closeWindows();
 	areaLeave();                             // a selecao em si continua
+	bucketLeave();
 	if (t == TAB_MOVE) maskEdit = false;      // o mover trata dos caminhos
 	if (t == TAB_SHAPES) {
 		if (curTool() == TAB_SHAPES) return;
@@ -116,11 +119,12 @@ enum { MT_TOOL, MT_LAYERS, MT_FILE, MT_N };
 #define MN_UNDO_Y 24
 #define MN_TAB_Y  56
 #define MN_BODY_Y 86
-#define MN_ROW    30
+#define MN_ROW    25        // seis linhas
 #define SL_X      96        // barras de tamanho e opacidade
 #define SL_W      164
 
-static int  menuTab, menuSlide;    // barra sendo arrastada: 1 tamanho, 2 opacidade
+static int  menuTab, menuSlide;    // barra arrastada: 1 tamanho, 2 opacidade, 3 corda, 4 media
+static bool menuStab;              // a folha da estabilizacao no lugar da aba
 static bool pickBack;              // o painel de cor veio do menu e volta a ele
 
 static const u8 quickSwatch[6] = { 0, 4, 8, 10, 11, 13 };
@@ -158,6 +162,7 @@ static void menuShow(void)
 	closeWindows();
 	menuOpen = true;
 	menuSlide = 0;
+	menuStab = false;
 	clShow();
 }
 
@@ -170,20 +175,35 @@ static void menuSliderSet(int x)
 	} else if (menuSlide == 2) {
 		int o = at * 255 / SL_W;
 		opacity = o < 12 ? 12 : o;            // nunca invisivel
+	} else if (menuSlide == 3) {
+		ropeLen = (at * ROPE_MAX + SL_W / 2) / SL_W;
+	} else if (menuSlide == 4) {
+		avgLen = 1 + (at * (AVG_MAX - 1) + SL_W / 2) / SL_W;
 	}
+}
+
+static void menuStabTab(int x, int row)
+{
+	if (row == 0)      { menuSlide = 3; menuSliderSet(x); }
+	else if (row == 1) { menuSlide = 4; menuSliderSet(x); }
+	else if (row == 5) menuStab = false;
 }
 
 static void menuToolTab(int x, int row)
 {
 	switch (row) {
 	case 0:
+		if (x >= 224)       bucketEnter();
+		else if (x >= SL_X) brushOpen();
+		break;
+	case 1:
 		if (x >= SL_X + SL_W + 6) { panelTypeWidth(); break; }
 		menuSlide = 1; menuSliderSet(x);
 		break;
-	case 1:
+	case 2:
 		menuSlide = 2; menuSliderSet(x);
 		break;
-	case 2:
+	case 3:
 		if (x >= 174) {
 			int i = (x - 174) / 22;
 			if (i > 5) break;
@@ -201,10 +221,11 @@ static void menuToolTab(int x, int row)
 			picker = pickBack = true;
 		}
 		break;
-	case 3:
-		if (x >= SL_X) smoothSet((x - SL_X) / 52 > 3 ? 3 : (x - SL_X) / 52);
-		break;
 	case 4:
+		if (x >= 262)       menuStab = true;
+		else if (x >= SL_X) smoothSet((x - SL_X) / 41 > 3 ? 3 : (x - SL_X) / 41);
+		break;
+	case 5:
 		if (x >= 242) {                           // a selecao de pixels
 			areaEnter();
 		} else if (x >= 200) {
@@ -212,6 +233,7 @@ static void menuToolTab(int x, int row)
 		} else if (x >= SL_X) {
 			leaveMove();
 			areaLeave();
+			bucketLeave();
 			tool = SH_RECT + ((x - SL_X) / 34 > 2 ? 2 : (x - SL_X) / 34);
 			eraser = dropper = false;
 		}
@@ -242,7 +264,11 @@ static bool menuInput(u32 kDown, u32 kHeld)
 		layersInput(kDown, kHeld);
 		return false;
 	}
-	if (!((kDown | kHeld) & KEY_TOUCH)) { menuSlide = 0; return false; }
+	if (!((kDown | kHeld) & KEY_TOUCH)) {
+		if (menuSlide >= 3) smoothSave();      // grava ao soltar a barra
+		menuSlide = 0;
+		return false;
+	}
 	hidTouchRead(&t);
 	int x = t.px, y = t.py;
 	if (!(kDown & KEY_TOUCH)) {
@@ -258,53 +284,78 @@ static bool menuInput(u32 kDown, u32 kHeld)
 		menuTab = i < 0 ? 0 : i >= MT_N ? MT_N - 1 : i;
 		if (menuTab == MT_LAYERS) clShow();
 	} else if (menuTab == MT_TOOL) {
-		menuToolTab(x, (y - MN_BODY_Y) / MN_ROW);
+		int row = (y - MN_BODY_Y) / MN_ROW;
+		if (menuStab) menuStabTab(x, row);
+		else          menuToolTab(x, row);
 	} else {
 		return menuFileTab(x, y);
 	}
 	return false;
 }
 
+// Trilho com marcador em `k` (0 a 1) e o valor ao lado.
+static void menuTrack(C2D_TextBuf buf, int row, float k, const char *value)
+{
+	float y = MN_BODY_Y + row * MN_ROW + 12;
+	C2D_DrawRectSolid(SL_X, y - 2, 0.96f, SL_W, 4, UI_TRACK);
+	C2D_DrawRectSolid(SL_X, y - 2, 0.965f, SL_W * k, 4, UI_MUTED);
+	C2D_DrawCircleSolid(SL_X + SL_W * k, y, 0.97f, 7, UI_TEXT);
+	menuLabel(buf, value, SL_X + SL_W + 12, y - 7, UI_TEXT);
+}
+
+static void menuDrawStab(C2D_TextBuf buf)
+{
+	char s[16];
+	menuLabel(buf, "Corda", 18, MN_BODY_Y + 5, UI_MUTED);
+	snprintf(s, sizeof s, ropeLen ? "%d px" : "n\xC3\xA3o", ropeLen);
+	menuTrack(buf, 0, (float)ropeLen / ROPE_MAX, s);
+	menuLabel(buf, "M\xC3\xA9" "dia", 18, MN_BODY_Y + MN_ROW + 5, UI_MUTED);
+	snprintf(s, sizeof s, avgLen > 1 ? "%d" : "n\xC3\xA3o", avgLen);
+	menuTrack(buf, 1, (float)(avgLen - 1) / (AVG_MAX - 1), s);
+	menuLabel(buf, "A corda alisa sem arrastar nas curvas;", 18, MN_BODY_Y + 2 * MN_ROW + 8, UI_MUTED);
+	menuLabel(buf, "a m\xC3\xA9" "dia tira o tremor fino.", 18, MN_BODY_Y + 3 * MN_ROW + 4, UI_MUTED);
+	menuButton(buf, 96, MN_BODY_Y + 5 * MN_ROW + 1, 128, 22, IC_BACK, "Voltar", false, false);
+}
+
 static void menuDrawTool(C2D_TextBuf buf)
 {
-	static const char *row[5] = { "Tamanho", "Opacidade", "Cor", "Suavizar", "Forma" };
+	static const char *row[6] = { "Pincel", "Tamanho", "Opacidade", "Cor", "Suavizar", "Forma" };
 	static const char *smooth[SMOOTH_N] = { "N\xC3\xA3o", "Leve", "M\xC3\xA9" "dia", "Forte" };
 	char s[16];
-	for (int i = 0; i < 5; i++) menuLabel(buf, row[i], 18, MN_BODY_Y + i * MN_ROW + 7, UI_MUTED);
+	if (menuStab) { menuDrawStab(buf); return; }
+	for (int i = 0; i < 6; i++) menuLabel(buf, row[i], 18, MN_BODY_Y + i * MN_ROW + 5, UI_MUTED);
 
-	// tamanho e opacidade: trilho com marcador e o valor
-	for (int i = 0; i < 2; i++) {
-		float y = MN_BODY_Y + i * MN_ROW + 14;
-		float k = i ? opacity / 255.0f : (brushR - 1) / (float)(MAX_R - 1);
-		C2D_DrawRectSolid(SL_X, y - 2, 0.96f, SL_W, 4, UI_TRACK);
-		C2D_DrawRectSolid(SL_X, y - 2, 0.965f, SL_W * k, 4, UI_MUTED);
-		C2D_DrawCircleSolid(SL_X + SL_W * k, y, 0.97f, 7, UI_TEXT);
-		if (i) snprintf(s, sizeof s, "%d%%", opacity * 100 / 255);
-		else   snprintf(s, sizeof s, "%d", brushR * 2);
-		menuLabel(buf, s, SL_X + SL_W + 12, y - 7, UI_TEXT);
-	}
+	float y = MN_BODY_Y + 1;
+	menuButton(buf, SL_X, y, 124, 22, IC_PENCIL, toolBrush[eraser].name, false, false);
+	menuButton(buf, 224, y, 82, 22, IC_FILL, "Balde", bucketMode, false);
 
-	float y = MN_BODY_Y + 2 * MN_ROW + 2;
-	uiRound(SL_X, y, 38, 24, 6, UI_WHITE, 0.96f);
-	C2D_DrawRectSolid(SL_X + 3, y + 3, 0.97f, 32, 18, c2d_of(brushRGB));
-	menuButton(buf, 140, y, 28, 24, IC_DROPPER, NULL, dropper, false);
+	snprintf(s, sizeof s, "%d", brushR * 2);
+	menuTrack(buf, 1, (brushR - 1) / (float)(MAX_R - 1), s);
+	snprintf(s, sizeof s, "%d%%", opacity * 100 / 255);
+	menuTrack(buf, 2, opacity / 255.0f, s);
+
+	y = MN_BODY_Y + 3 * MN_ROW + 1;
+	uiRound(SL_X, y, 38, 22, 6, UI_WHITE, 0.96f);
+	C2D_DrawRectSolid(SL_X + 3, y + 3, 0.97f, 32, 16, c2d_of(brushRGB));
+	menuButton(buf, 140, y, 28, 22, IC_DROPPER, NULL, dropper, false);
 	for (int i = 0; i < 6; i++) {
 		const float *w = swatch[quickSwatch[i]];
-		C2D_DrawRectSolid(175 + i * 22, y + 2, 0.96f, 20, 20, UI_TRACK);
-		C2D_DrawRectSolid(176 + i * 22, y + 3, 0.97f, 18, 18, c2d_of(hsv2rgb(w[0], w[1], w[2])));
+		C2D_DrawRectSolid(175 + i * 22, y + 1, 0.96f, 20, 20, UI_TRACK);
+		C2D_DrawRectSolid(176 + i * 22, y + 2, 0.97f, 18, 18, c2d_of(hsv2rgb(w[0], w[1], w[2])));
 	}
 
-	y = MN_BODY_Y + 3 * MN_ROW + 2;
+	y = MN_BODY_Y + 4 * MN_ROW + 1;
 	for (int i = 0; i < SMOOTH_N; i++)
-		menuButton(buf, SL_X + i * 52, y, 50, 24, IC_NONE, smooth[i], i == smoothing, false);
+		menuButton(buf, SL_X + i * 41, y, 39, 22, IC_NONE, smooth[i], i == smoothing, false);
+	menuButton(buf, 262, y, 44, 22, IC_NONE, "Mais", ropeLen || avgLen > 1, false);
 
-	y = MN_BODY_Y + 4 * MN_ROW + 2;
+	y = MN_BODY_Y + 5 * MN_ROW + 1;
 	for (int i = 0; i < 3; i++)
-		menuButton(buf, SL_X + i * 34, y, 32, 24, IC_RECT + i, NULL,
-		           !areaMode && tool == SH_RECT + i, false);
+		menuButton(buf, SL_X + i * 34, y, 32, 22, IC_RECT + i, NULL,
+		           !areaMode && !bucketMode && tool == SH_RECT + i, false);
 	// cheio ou so o contorno
-	menuButton(buf, 200, y, 38, 24, shapeFilled ? IC_FILL : IC_RECT, NULL, false, false);
-	menuButton(buf, 242, y, 64, 24, IC_NONE, "Sele\xC3\xA7\xC3\xA3o", areaMode, false);
+	menuButton(buf, 200, y, 38, 22, shapeFilled ? IC_FILL : IC_RECT, NULL, false, false);
+	menuButton(buf, 242, y, 64, 22, IC_NONE, "Sele\xC3\xA7\xC3\xA3o", areaMode, false);
 }
 
 static void menuDraw(C2D_TextBuf buf)

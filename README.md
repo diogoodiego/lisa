@@ -13,12 +13,17 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 
 - Canvas 320×240 1:1 na tela de baixo. Desenho novo vem com três camadas; cabem
   até 8 no Old 3DS e 16 no New
-- Pincel redondo com máscara pré-calculada e interpolação de traço
+- Pincéis: o redondo de sempre e mais 15 (lápis, canetas, marcador, aerógrafos,
+  carvão, giz, pastel, aquarela, misturar e borrar), com um estúdio para criar
+  os seus. Ponta, grão, giro, dispersão, afinamento e resposta à velocidade
+- Balde de tinta com limite ajustável, fechamento de frestas e referência na
+  imagem inteira
 - Borracha por alpha, paleta HSV com opacidade, 16 swatches e conta-gotas
 - Desfazer/refazer de pixels, caminhos, nós, máscaras e das operações de camada.
   O histórico guarda até 256 passos, limitado por memória (8 MB no Old 3DS,
   24 MB no New), com spinner quando reassar os caminhos demora
-- Suavização de traço em quatro níveis e anel mostrando a espessura sob a caneta
+- Suavização de traço em quatro níveis, mais corda e média móvel, e anel
+  mostrando a espessura sob a caneta
 - Lista de elementos com agrupamento, ordem e exclusão
 - Camadas: criar, duplicar, apagar, mesclar, renomear, reordenar, ocultar e
   limpar, com opacidade e 16 modos de mesclagem
@@ -82,8 +87,8 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 ## Testar
 
 Os módulos sem tela (documento, formato de arquivo, desfazer, operações de
-camada, composição, seleção, transformação e limites de memória) têm testes que rodam no PC, com
-AddressSanitizer:
+camada, composição, seleção, transformação, motor de pincel, balde e limites de
+memória) têm testes que rodam no PC, com AddressSanitizer:
 
 ```powershell
 docker run --rm -v "${PWD}:/3dsilu" -w /3dsilu devkitpro/devkitarm make test
@@ -180,18 +185,63 @@ não fecham o menu; é o único lugar onde eles estão.
 
 | Aba | O que tem |
 |---|---|
-| Ferramenta | tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma, contorno/preenchida e **Seleção** |
+| Ferramenta | **Pincel** e **Balde**, tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma, contorno/preenchida e **Seleção** |
 | Camadas | a lista de camadas, na tela de baixo inteira (ver [Camadas](#camadas)) |
 | Arquivo | salvar projeto, exportar PNG, exportar SVG, voltar ao início |
 
 **Suavização:** não, leve (padrão), média ou forte. Quanto mais forte, mais o
 traço atrasa atrás da caneta; ao soltar, a ponta vai até onde ela parou.
+**Mais** abre dois ajustes que se somam a ela: **Corda** (0 a 24 px: a ponta só
+anda quando a caneta se afasta mais que isso) e **Média** (das últimas 1 a 12
+amostras, para tremor fino).
 
 ### Desenhando
 
 Enquanto a caneta aperta o canvas, um anel mostra a espessura do traço no
 tamanho em que ele sai (acompanha o zoom). Na camada vetorial, a Borracha apaga
 o caminho tocado.
+
+### Pincéis
+
+Menu (`L`), aba **Ferramenta**, o botão com o nome do pincel. A lista mostra um
+traço de cada um; tocar escolhe, e tocar de novo no escolhido (ou **Editar**)
+abre o estúdio. A **Borracha** tem o próprio pincel: abra a lista com ela ativa.
+
+No estúdio, a metade de cima da tela de baixo é para rabiscar, e a de baixo tem
+as abas **Forma**, **Traço**, **Grão**, **Dinâmica** e **Mistura**. A tela de
+cima mostra a ponta, o grão e um traço de referência. A mudança já vale no
+desenho, até você escolher outro pincel. **Novo** grava como pincel seu,
+**Salvar** regrava um seu e **Apagar**, na lista, o remove. Os embutidos não se
+alteram. Cabem 27 na lista.
+
+- **Velocidade:** muda a espessura ou a força conforme a pressa da caneta
+  (o Nanquim afina quando corre). A faixa ainda precisa ser calibrada no console.
+- **Misturar** e **Borrar** arrastam a tinta que está embaixo. Só em camada
+  raster.
+- **Aquarela:** acumula devagar, tem grão e escurece a borda quando a caneta
+  sai.
+- As **Formas** usam o pincel escolhido, sem o que depende do gesto
+  (velocidade, afinamento e borrar).
+- Em **camada vetorial** o caminho guarda o pincel e é redesenhado com ele. No
+  SVG sai um traço simples, e o app avisa.
+
+Para fazer um à mão, ponha em `sdmc:/3dsilu/pinceis/` um `.txt` de linhas
+`chave=valor` (os embutidos, em `romfs/pinceis/`, servem de modelo). Pontas
+(`ponta-*.png`) e grãos (`grao-*.png`) são PNGs em cinza de até 128×128.
+
+### Balde
+
+Menu (`L`), aba **Ferramenta**, **Balde**. Um toque preenche com a cor e a
+opacidade do pincel; arrastar para os lados antes de soltar muda o limite e
+refaz o preenchimento na hora. Respeita a seleção e o alfa bloqueado, e só
+pinta em camada raster.
+
+| Botão | Ação |
+|---|---|
+| **Lê camada** / **Lê tudo** | onde procurar as bordas. Com **tudo**, dá para pintar numa camada abaixo da linha |
+| **Frestas** | não vaza por aberturas de até esse tamanho (0 a 4) |
+| **Expandir** | entra 1 ou 2 px por baixo da borda suave da linha |
+| **Limite** | o quanto uma cor pode diferir da tocada |
 
 ### Camadas
 
@@ -373,6 +423,7 @@ tipo e troca o de uma camada vazia.
 ## Arquivos
 
 - `source/` — o app
+- `romfs/` — os pincéis embutidos, gerados por `node scripts/gerar-pinceis.js`
 - `testes/` — testes do PC e desenhos de exemplo no formato antigo
 - `ROADMAP.md` — funcionalidades a caminho, por fase
 - `MVP.md` — escopo, arquitetura, decisões com o porquê, e o roadmap
@@ -389,4 +440,5 @@ No cartão SD, em `sdmc:/3dsilu/`:
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações
 - `referencia.png` — se existir, aparece na tela de cima
-- `suavizacao.cfg` — o nível de suavização escolhido
+- `suavizacao.cfg` — a suavização, a corda e a média escolhidas
+- `pinceis/` — os seus pincéis e as imagens deles

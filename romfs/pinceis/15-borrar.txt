@@ -1,0 +1,5 @@
+nome=Borrar
+dureza=30
+espacamento=8
+mistura=90
+fluxo=90

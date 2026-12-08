@@ -9,6 +9,7 @@
 
 #include "proj.h"
 #include "vetor.h"
+#include "pincel.h"
 
 #define DOC_W      320       // os desenhos novos
 #define DOC_H      240
@@ -16,6 +17,7 @@
 #define LAYER_MAX  16        // o formato e as miniaturas contam com isso
 #define PATHS_MAX  512
 #define LAYER_NAME 24
+#define DOC_BRUSHES 32       // pinceis diferentes nos caminhos de um desenho
 
 // Modos de mesclagem, na ordem em que o arquivo os numera.
 enum { BL_NORMAL, BL_MULTIPLY, BL_SCREEN, BL_OVERLAY, BL_DARKEN, BL_LIGHTEN, BL_ADD, BL_DIFF,
@@ -62,6 +64,10 @@ static bool  maskEdit;     // a tinta vai para a mascara da ativa
 static u8   *areaMask, *areaWork;
 static bool  areaOn;
 static u32   areaSerial;   // muda quando a selecao muda
+// Os pinceis dos caminhos. So cresce enquanto o documento esta aberto (o
+// desfazer guarda os indices); o arquivo leva os que estao em uso.
+static Brush docBrush[DOC_BRUSHES];
+static int   docBrushN;
 static int   dirtyX0, dirtyY0, dirtyX1, dirtyY1;   // o que mudou na ativa desde o envio
 static bool  projDirty;
 static bool  tlPending;    // ha acao nova para o time-lapse
@@ -79,6 +85,33 @@ static void bakeLayer(int li);
 static void vistaInvalidate(void);
 static bool undoResize(int w, int h);
 static void undoClear(void);
+
+static const Brush *pathBrush(const Path *p)
+{
+	return p->brush && p->brush <= docBrushN ? &docBrush[p->brush - 1] : &BRUSH_PLAIN;
+}
+
+// O numero de `b` num caminho. O que so vale na hora (velocidade, borrar) sai.
+static u8 docBrushIndex(const Brush *b)
+{
+	Brush c = *b;
+	c.speedSize = c.speedOpacity = 0;
+	c.mix = c.ink = c.sampleAll = 0;
+	if (brushIsPlain(&c)) return 0;
+	for (int i = 0; i < docBrushN; i++)
+		if (!memcmp(&docBrush[i], &c, sizeof c)) return i + 1;
+	if (docBrushN >= DOC_BRUSHES) return 0;
+	docBrush[docBrushN] = c;
+	return ++docBrushN;
+}
+
+// Ha caminho que as curvas desenhadas pela GPU nao representam?
+static bool layerTextured(const Layer *L)
+{
+	for (int k = 0; k < L->paths; k++)
+		if (!brushIsSolid(pathBrush(&L->path[k]))) return true;
+	return false;
+}
 
 static void docDirty(int x0, int y0, int x1, int y1)
 {
@@ -284,6 +317,7 @@ static bool docInstall(Layer *nl, int w, int h, int n, int act)
 	for (int i = 0; i < LAYER_MAX; i++) layerFree(&layer[i]);
 	memcpy(layer, nl, (size_t)n * sizeof(Layer));
 	doc.n = n;
+	docBrushN = 0;
 	areaOn = false;
 	areaSerial++;
 	setActive(act);

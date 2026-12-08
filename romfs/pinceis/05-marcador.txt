@@ -1,0 +1,5 @@
+nome=Marcador
+forma=quadrada
+dureza=85
+espacamento=6
+fluxo=60

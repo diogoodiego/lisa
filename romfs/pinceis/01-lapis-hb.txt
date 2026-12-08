@@ -1,0 +1,7 @@
+nome=Lápis HB
+dureza=70
+espacamento=18
+grao=grao-papel.png
+profundidade=60
+fluxo=80
+vel_opacidade=-30

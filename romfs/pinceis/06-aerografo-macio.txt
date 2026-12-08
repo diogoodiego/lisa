@@ -1,0 +1,5 @@
+nome=Aerógrafo macio
+dureza=0
+espacamento=12
+fluxo=7
+acumula=1

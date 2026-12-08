@@ -21,17 +21,13 @@
 #include "ops.h"
 #include "area.h"
 #include "deforma.h"
+#include "preencher.h"
+#include "tinta.h"
 #include "ui.h"
 #include <sys/stat.h>
 
 #define SCR_W    320      // a tela de baixo; o canvas pode ter outro tamanho
 #define SCR_H    240
-
-#define MAX_R    32
-#define MASK_DIM (2 * MAX_R + 1)
-
-#define RGBA8(r, g, b, a) \
-	(((u32)(r) << 24) | ((u32)(g) << 16) | ((u32)(b) << 8) | (u32)(a))
 
 #define TRANSFER_FLAGS                                      \
 	(GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |   \
@@ -45,11 +41,10 @@ static Limits limits;     // o que cabe neste aparelho
 static void elemRebuild(int focus);
 static void busyBegin(void), busyTick(void);
 
-static u8   mask[MASK_DIM * MASK_DIM];
-static int  brushR = 6;
-static u32  brushRGB;
-static int  opacity = 255;
-static bool dropper;
+// Pincel e borracha escolhem cada um o seu; toolLib e de qual da biblioteca veio.
+static Brush toolBrush[2];
+static int   toolLib[2];
+static bool  dropper;
 static int  tool;                     // SH_BRUSH ou a forma ativa
 static bool shapeFilled;
 static bool fromShape;                // o mover abriu sozinho, pela forma criada
@@ -62,12 +57,7 @@ static bool rzMoved;
 static float rzBox[4], rzStart[2];
 // as 8 alcas, em fracao da caixa
 static const float HX[8] = { 0, .5f, 1, 1, 1, .5f, 0, 0 }, HY[8] = { 0, 0, 0, .5f, 1, 1, 1, .5f };
-// Traco translucido: cada pixel compoe UMA vez sobre o estado anterior ao
-// traco, com a maior cobertura vista. Senao as estampas se somam e escurecem.
-static bool stroking;
-static u8  *paintMask;                // o traco vai para esta mascara
-static bool keepAlpha;                // alfa bloqueado: so a cor muda
-static bool eraser, picker;
+static bool picker;
 static RefImage ref;
 static int  idleFrames;
 
@@ -76,6 +66,31 @@ enum { XM_OFF, XM_FREE, XM_DISTORT, XM_WARP, XM_LIQUIFY };
 static bool areaMode;
 static int  xfMode;
 static void areaEnter(void), areaLeave(void), areaCancelGesture(void), xformFinish(void);
+// A lista e o estudio de pincel (estudio.h) e o balde (balde.h)
+enum { BRS_OFF, BRS_LIST, BRS_STUDIO };
+static int  brushScreen;
+static bool bucketMode;
+static void brushOpen(void), brushClose(void);
+static void bucketEnter(void), bucketLeave(void), bucketCancel(void);
+
+// As imagens de ponta e de grao: qualquer PNG, lido em tons de cinza.
+static u8 *grayLoad(const char *path, int *w, int *h)
+{
+	png_image pi;
+	memset(&pi, 0, sizeof pi);
+	pi.version = PNG_IMAGE_VERSION;
+	if (!png_image_begin_read_from_file(&pi, path)) return NULL;
+	if (pi.width > TEX_SIDE || pi.height > TEX_SIDE) { png_image_free(&pi); return NULL; }
+	pi.format = PNG_FORMAT_GRAY;
+	u8 *px = (u8 *)calloc(pi.width, pi.height);     // o transparente vira preto
+	if (!px || !png_image_finish_read(&pi, NULL, px, 0, NULL)) {
+		png_image_free(&pi);
+		free(px);
+		return NULL;
+	}
+	*w = pi.width; *h = pi.height;
+	return px;
+}
 
 static bool selMode;
 static int  selPath = -1;
@@ -136,132 +151,6 @@ static void handDrag(int x, int y)
 	}
 	handMoved = true;
 	handX = x; handY = y;
-}
-
-// ---------------------------------------------------------------- pincel
-
-static int stampR;      // meia largura da mascara montada
-
-// Raio fracionario para o traco que afina e engrossa sem degraus.
-static void buildMaskF(float r)
-{
-	int   c     = (int)ceilf(r);
-	int   dim   = 2 * c + 1;
-	float inner = r * 0.65f;          // miolo cheio, borda suave nos 35% de fora
-	stampR = c;
-	for (int y = 0; y < dim; y++) {
-		for (int x = 0; x < dim; x++) {
-			float dx = (float)x - c, dy = (float)y - c;
-			float d  = sqrtf(dx * dx + dy * dy);
-			float a;
-			if (d <= inner)   a = 1.0f;
-			else if (d >= r)  a = 0.0f;
-			else              a = 1.0f - (d - inner) / (r - inner);
-			mask[y * MASK_DIM + x] = (u8)(a * 255.0f + 0.5f);
-		}
-	}
-}
-
-static void buildMask(int r)
-{
-	buildMaskF(r);
-}
-
-// Pinta (ou apaga) um pixel com alpha "reto": a cor nao escurece sobre
-// transparente.
-static inline u32 paintPixel(u32 d, u32 a)
-{
-	u32 ia = 255 - a, da = d & 0xFF;
-	if (keepAlpha) {
-		if (eraser || !da) return d;
-		return RGBA8((((brushRGB >> 16) & 0xFF) * a + (d >> 24) * ia) / 255,
-		             (((brushRGB >>  8) & 0xFF) * a + ((d >> 16) & 0xFF) * ia) / 255,
-		             ((brushRGB & 0xFF) * a + ((d >> 8) & 0xFF) * ia) / 255, da);
-	}
-	if (eraser) return (d & ~0xFFu) | (da * ia / 255);
-	u32 keep = da * ia / 255, out = a + keep;
-	if (!out) return d;
-	u8 sr = brushRGB >> 16, sg = brushRGB >> 8, sb = brushRGB;
-	return RGBA8((sr * a + (d >> 24) * keep) / out,
-	             (sg * a + ((d >> 16) & 0xFF) * keep) / out,
-	             (sb * a + ((d >> 8) & 0xFF) * keep) / out, out);
-}
-
-// A selecao que pesa a tinta; nula no que e vetor, que nao se recorta.
-static const u8 *paintSel;
-
-static const u8 *selFor(int li, bool onMask)
-{
-	return areaOn && (onMask || layer[li].kind == LK_RASTER) ? areaMask : NULL;
-}
-
-static inline void plot(int x, int y, u32 a)
-{
-	size_t i = (size_t)y * CANVAS_W + x;
-	if (stroking) {
-		if (a <= strokeCov[i]) return;
-		strokeCov[i] = a;
-	}
-	if (paintSel) {
-		a = a * paintSel[i] / 255;
-		if (!a) return;
-	}
-	if (paintMask) {                       // o pincel esconde, a borracha mostra
-		u32 under = stroking ? ((const u8 *)strokeBase)[i] : paintMask[i];
-		paintMask[i] = ((eraser ? 255 : 0) * a + under * (255 - a)) / 255;
-		return;
-	}
-	canvas[i] = paintPixel(stroking ? strokeBase[i] : canvas[i], a);
-}
-
-static void strokeBegin(void)
-{
-	size_t n = (size_t)CANVAS_W * CANVAS_H;
-	if (paintMask) memcpy(strokeBase, paintMask, n);
-	else           memcpy(strokeBase, canvas, n * 4);
-	memset(strokeCov, 0, n);
-	stroking = true;
-}
-
-static void stamp(int cx, int cy)
-{
-	int r = stampR, dim = 2 * r + 1;
-	int x0 = cx - r, y0 = cy - r;
-
-	int sx = x0 < 0 ? -x0 : 0;
-	int sy = y0 < 0 ? -y0 : 0;
-	int ex = (x0 + dim > CANVAS_W) ? CANVAS_W - x0 : dim;
-	int ey = (y0 + dim > CANVAS_H) ? CANVAS_H - y0 : dim;
-	if (sx >= ex || sy >= ey) return;
-	docDirty(x0 + sx, y0 + sy, x0 + ex, y0 + ey);
-
-	for (int y = sy; y < ey; y++) {
-		const u8 *mrow = mask + y * MASK_DIM;
-		for (int x = sx; x < ex; x++) {
-			u32 a = mrow[x] * opacity / 255;
-			if (a) plot(x0 + x, y0 + y, a);
-		}
-	}
-}
-
-static float residual;   // sobra de espacamento, atravessa os segmentos
-
-static void segment(float x0, float y0, float x1, float y1)
-{
-	float dx = x1 - x0, dy = y1 - y0;
-	float len = sqrtf(dx * dx + dy * dy);
-	if (len < 0.0001f) return;
-
-	float sp = brushR * 0.5f;        // = width/4, com width = 2r
-	if (sp < 1.0f) sp = 1.0f;
-
-	float t = residual;
-	while (t <= len) {
-		stamp((int)(x0 + dx * (t / len) + 0.5f),
-		      (int)(y0 + dy * (t / len) + 0.5f));
-		t += sp;
-	}
-	residual = t - len;              // sem isso o traco engrossa a cada amostra
 }
 
 // ---------------------------------------------------------------- grupos
@@ -431,99 +320,6 @@ static bool layerWipe(void)
 	return true;
 }
 
-
-// ------------------------------------------------------------- assar
-//
-// Assar um caminho e achatar as cubicas e rodar o MESMO laco de stamps do
-// pincel raster. O codigo do pincel nao muda; muda so de onde vem os pontos.
-// Em troca, mexe nos globais do pincel e precisa devolve-los como estavam.
-
-// raio em quartos de pixel: suave o bastante, sem remontar a mascara a toa
-static float taperRadius(float width)
-{
-	float r = lrintf(width * 2) / 4.0f;
-	return r < 0.75f ? 0.75f : r > MAX_R ? MAX_R : r;
-}
-
-// O mesmo que segment(), com a espessura indo de wa ate wb.
-static void segmentTaper(float x0, float y0, float x1, float y1, float wa, float wb, float *curR)
-{
-	float dx = x1 - x0, dy = y1 - y0;
-	float len = sqrtf(dx * dx + dy * dy);
-	if (len < 0.0001f) return;
-
-	float t = residual;
-	while (t <= len) {
-		float r = taperRadius(wa + (wb - wa) * t / len);
-		if (r != *curR) buildMaskF(*curR = r);
-		stamp((int)(x0 + dx * (t / len) + 0.5f), (int)(y0 + dy * (t / len) + 0.5f));
-		t += r < 2.0f ? 1.0f : r * 0.5f;
-	}
-	residual = t - len;
-}
-
-// `m` nulo assa nos pixels da camada; senao, esconde aquele trecho da mascara.
-static void bakePath(int li, const Path *p, u8 *m)
-{
-	if (p->count < 2) return;
-
-	int   sR = brushR; u32 sC = brushRGB; bool sE = eraser; u32 *sCv = canvas;
-	int   sO = opacity; bool sS = stroking;
-	float sRes = residual;
-	u8   *sM = paintMask; bool sK = keepAlpha;
-	const u8 *sSel = paintSel;
-	paintMask = m;
-	paintSel  = selFor(li, m != NULL);
-	keepAlpha = !m && layer[li].kind == LK_RASTER && layer[li].alphaLock;
-
-	brushR = p->width / 2;
-	if (brushR < 1)     brushR = 1;
-	if (brushR > MAX_R) brushR = MAX_R;
-	brushRGB = p->rgba & 0xFFFFFF;
-	opacity  = 255 - (p->rgba >> 24);
-	eraser   = false;
-	canvas   = layer[li].px;
-	buildMask(brushR);
-	residual = 0.0f;
-
-	stroking = false;
-	// contorno e preenchimento contam uma vez; com selecao, a borda suave dela
-	// tambem nao pode somar
-	if (opacity < 255 || paintSel) strokeBegin();
-	if (p->closed && p->filled) {
-		memset(bakeMark, 0, (size_t)CANVAS_W * CANVAS_H * 4);
-		pathFillPixels(p, bakeMark, CANVAS_W, CANVAS_H, CANVAS_W, 1);
-		for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
-			if (bakeMark[i]) plot(i % CANVAS_W, i / CANVAS_W, opacity);
-	}
-
-	float ax, ay;
-	bool  taper = pathVariable(p);
-	float curR = 0;
-	bezierPoint(&p->n[0], &p->n[1], 0.0f, &ax, &ay);
-	if (taper) buildMaskF(curR = taperRadius(nodeWidth(p, 0)));
-	stamp((int)(ax + 0.5f), (int)(ay + 0.5f));
-	for (int s = 0; s < pathSegs(p); s++) {
-		const Node *na = &p->n[s], *nb = &p->n[(s + 1) % p->count];
-		float wa = nodeWidth(p, s), wb = nodeWidth(p, (s + 1) % p->count);
-		int st = bezierSteps(na, nb);
-		for (int k = 1; k <= st; k++) {
-			float bx, by;
-			bezierPoint(na, nb, (float)k / st, &bx, &by);
-			if (taper)
-				segmentTaper(ax, ay, bx, by, wa + (wb - wa) * (k - 1) / st,
-				             wa + (wb - wa) * k / st, &curR);
-			else
-				segment(ax, ay, bx, by);
-			ax = bx; ay = by;
-		}
-	}
-
-	brushR = sR; brushRGB = sC; eraser = sE; canvas = sCv; residual = sRes;
-	opacity = sO; stroking = sS;
-	paintMask = sM; keepAlpha = sK; paintSel = sSel;
-	buildMask(brushR);
-}
 
 // ---------------------------------------------------------- carregando
 //
@@ -1089,20 +885,22 @@ static void lockWarn(const char *msg)
 
 // ------------------------------------------------- captura vetorial
 
-static float sampX[SAMP_MAX], sampY[SAMP_MAX];
+static float sampX[SAMP_MAX], sampY[SAMP_MAX], sampF[SAMP_MAX];   // F: fator de espessura
 static int   sampN;
 
-static void sampAdd(float x, float y)
+static void sampAdd(float x, float y, float f)
 {
 	if (sampN > 0) {
 		float dx = x - sampX[sampN - 1], dy = y - sampY[sampN - 1];
 		if (dx * dx + dy * dy < 2.25f / (vz * vz)) return;      // < 1,5 px: o RDP jogaria fora
 	}
 	if (sampN >= SAMP_MAX) {                        // cheio: fica com uma de cada duas
-		for (int i = 0; i * 2 < sampN; i++) { sampX[i] = sampX[i * 2]; sampY[i] = sampY[i * 2]; }
+		for (int i = 0; i * 2 < sampN; i++) {
+			sampX[i] = sampX[i * 2]; sampY[i] = sampY[i * 2]; sampF[i] = sampF[i * 2];
+		}
 		sampN /= 2;
 	}
-	sampX[sampN] = x; sampY[sampN] = y; sampN++;
+	sampX[sampN] = x; sampY[sampN] = y; sampF[sampN] = f; sampN++;
 }
 
 // Fecha o traco numa camada vetorial: ajusta a curva, guarda e reassa a
@@ -1116,6 +914,17 @@ static void vectorCommit(void)
 		L->pathsHi = L->paths;                      // o refazer pendente morre aqui
 		Path np;
 		if (pathFit(&np, sampX, sampY, sampN, RDP_TOL / vz, (u8)(brushR * 2), brushRGB | ((u32)(255 - opacity) << 24))) {
+			np.brush = docBrushIndex(&toolBrush[0]);
+			// a espessura que a velocidade deu fica nos nos
+			for (int i = 0; toolBrush[0].speedSize && i < np.count; i++) {
+				int   at = 0;
+				float best = 1e30f;
+				for (int j = 0; j < sampN; j++) {
+					float dx = sampX[j] - (float)np.n[i].x / SUB, dy = sampY[j] - (float)np.n[i].y / SUB;
+					if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; at = j; }
+				}
+				nodeSetWidth(&np, i, np.width * sampF[at]);
+			}
 			L->path[L->paths++] = np;
 			L->pathsHi = L->paths;
 		}
@@ -1135,6 +944,17 @@ static bool shapeCurrent(Path *p)
 	return true;
 }
 
+// As formas usam o pincel escolhido, sem o que depende do gesto: borrar,
+// velocidade e as pontas afinadas.
+static Brush shapeBrush(void)
+{
+	Brush b = toolBrush[0];
+	if (b.mix) return BRUSH_PLAIN;
+	b.speedSize = b.speedOpacity = 0;
+	b.taperIn = b.taperOut = 0;
+	return b;
+}
+
 // Em camada vetorial a forma vira um caminho e fica selecionada, como no
 // Figma. Na raster ela vira pixels.
 static void shapeCommit(void)
@@ -1145,10 +965,12 @@ static void shapeCommit(void)
 	if (L->kind == LK_VECTOR && !maskEdit && L->paths >= PATHS_MAX) return;
 	if (!shapeCurrent(&p)) return;
 	undoPush();
+	Brush sb = shapeBrush();
 	if (maskEdit && L->mask) {
-		bakePath(active, &p, L->mask);
+		bakePathWith(active, &p, L->mask, &sb);
 		pathFree(&p);
 	} else if (L->kind == LK_VECTOR) {
+		p.brush = docBrushIndex(&sb);
 		pathsTrim();
 		L->path[L->paths++] = p;
 		L->pathsHi = L->paths;
@@ -1157,7 +979,7 @@ static void shapeCommit(void)
 		selPath = L->paths - 1;
 		curX = sx1; curY = sy1;
 	} else {
-		bakePath(active, &p, NULL);
+		bakePathWith(active, &p, NULL, &sb);
 		pathFree(&p);
 	}
 }
@@ -1402,6 +1224,13 @@ static bool exportSVG(void)
 	bool ok = whole && !ferror(f);
 	ok = (fclose(f) == 0) && ok;
 	if (!ok) remove(path);
+	for (int i = 0; ok && i < doc.n; i++)
+		if (layer[i].kind == LK_VECTOR && layerSeen(i) && layerTextured(&layer[i])) {
+			// o SVG so sabe o traco cheio
+			lockWarn("SVG: pinc\xC3\xA9is viram tra\xC3\xA7o simples");
+			lockFrames = 180;
+			break;
+		}
 	return ok;
 }
 
@@ -1430,23 +1259,35 @@ static bool exportPNG(void)
 static const float SMOOTH_K[SMOOTH_N] = { 1.0f, 0.6f, 0.35f, 0.18f };
 static int smoothing = 1;
 
+// O arquivo: o nivel, a corda e a media ("10801"); versoes antigas leem so o
+// primeiro digito.
 static void smoothLoad(void)
 {
 	FILE *f = fopen(SMOOTH_CFG, "rb");
 	if (!f) return;
-	int c = fgetc(f);
-	if (c >= '0' && c < '0' + SMOOTH_N) smoothing = c - '0';
+	char s[8] = "";
+	size_t n = fread(s, 1, 5, f);
+	fclose(f);
+	if (n && s[0] >= '0' && s[0] < '0' + SMOOTH_N) smoothing = s[0] - '0';
+	if (n < 5) return;
+	int rope = (s[1] - '0') * 10 + s[2] - '0', avg = (s[3] - '0') * 10 + s[4] - '0';
+	if (rope >= 0 && rope <= ROPE_MAX) ropeLen = rope;
+	if (avg >= 1 && avg <= AVG_MAX) avgLen = avg;
+}
+
+static void smoothSave(void)
+{
+	mkdir("sdmc:/3dsilu", 0777);
+	FILE *f = fopen(SMOOTH_CFG, "wb");
+	if (!f) return;
+	fprintf(f, "%d%02d%02d", smoothing, ropeLen, avgLen);
 	fclose(f);
 }
 
 static void smoothSet(int n)
 {
 	smoothing = (n + SMOOTH_N) % SMOOTH_N;
-	mkdir("sdmc:/3dsilu", 0777);
-	FILE *f = fopen(SMOOTH_CFG, "wb");
-	if (!f) return;
-	fputc('0' + smoothing, f);
-	fclose(f);
+	smoothSave();
 }
 
 // ------------------------------------------------------------- menu
@@ -1459,6 +1300,8 @@ static bool menuOpen;
 #include "menu.h"
 #include "transformar.h"
 #include "selecionar.h"
+#include "estudio.h"
+#include "balde.h"
 
 // Tela de cima: as quatro ferramentas e, acima delas, o botao do menu.
 static void drawBar(C2D_TextBuf buf)
@@ -1469,6 +1312,9 @@ static void drawBar(C2D_TextBuf buf)
 	C2D_Text t;
 	uiTextW(buf, &t, "menu", 0.45f);
 	uiText(&t, x + 5, UI_HINT_Y + 3, 0.7f, 0.45f, UI_MUTED);
+	C2D_Text name;                      // o pincel em uso
+	float nw = uiTextW(buf, &name, bucketMode ? "Balde" : toolBrush[eraser].name, 0.45f);
+	uiText(&name, 394 - nw, UI_HINT_Y + 3, 0.7f, 0.45f, UI_TEXT);
 	uiTabs(buf, shapeWin ? TAB_SHAPES : curTool(), key);
 }
 
@@ -1496,6 +1342,9 @@ int main(void)
 	}
 	refLoad(&ref, "sdmc:/3dsilu/referencia.png");   // sem arquivo, sem referencia
 	brushRGB = hsv2rgb(colH, colS, colV);
+	romfsInit();
+	libLoad("romfs:/pinceis", "sdmc:/3dsilu/pinceis");   // sem eles, fica o simples
+	toolBrush[0] = toolBrush[1] = BRUSH_PLAIN;
 
 	buildMask(brushR);
 	bool healthy = clipSelfTest();
@@ -1532,6 +1381,9 @@ int main(void)
 	C2D_TextBuf textBuf = C2D_TextBufNew(1024);
 	int   pen = 0;        // 0 fora, 1 primeira amostra descartada, 2 desenhando, 3 ignorar
 	float px = 0, py = 0, lx = 0, ly = 0;
+	float penK = 0;       // velocidade do traco, de 0 a 1
+	int   rawX = 0, rawY = 0;
+	u64   penTick = 0;
 
 	while (aptMainLoop()) {
 		hidScanInput();
@@ -1549,7 +1401,7 @@ int main(void)
 			if (!(hidKeysHeld() & KEY_TOUCH)) swallow = false;
 			kDown &= ~KEY_TOUCH; kHeld &= ~KEY_TOUCH; kUp &= ~KEY_TOUCH;
 		}
-		int modal = menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : 0;
+		int modal = menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : brushScreen ? 5 : 0;
 
 		// L e Y/X/B/A valem em todo o editor, menos no meio de um traco
 		if (!atHome && healthy && pen != 1 && pen != 2 && pen != 4 && !drag && !grabbed) {
@@ -1571,14 +1423,14 @@ int main(void)
 			nodeWidthPad(pad.dx);
 		else
 			padHeld = 0;
-		if (!atHome && !elemOpen) {
+		if (!atHome && !elemOpen && !brushScreen) {
 			float nz = vz;
 			if (padY > 30 && !padHeld) {
 				// no curso todo, dobra em cerca de meio segundo
 				nz = fminf(fmaxf(vz * powf(2.0f, pad.dy / 4500.0f), 1), 8);
 				if (pad.dy < 0 && nz < 1.03f) nz = 1;
 			}
-			if (nz != vz && pen != 2 && pen != 4 && !drag && !areaDragging && !xfGrab && !lqPen) {
+			if (nz != vz && pen != 2 && pen != 4 && !drag && !areaDragging && !xfGrab && !lqPen && !bkPen) {
 				// o ponto de ancora fica parado na tela: o ultimo toque na selecao
 				// e nos nos, quando visivel; senao o centro
 				float ax = vx + SCR_W / vz / 2, ay = vy + SCR_H / vz / 2;
@@ -1615,6 +1467,9 @@ int main(void)
 		} else if (menuOpen) {
 			if (menuInput(kDown, kHeld)) { atHome = true; filesRefresh(curName); }
 			pen = 3;                      // o toque que fechou o menu nao desenha
+		} else if (brushScreen) {
+			brushInput(kDown, kHeld);
+			pen = 3;
 		} else if (picker) {
 			if (kHeld & KEY_TOUCH) {
 				touchPosition t;
@@ -1670,6 +1525,9 @@ int main(void)
 			pen = 3;                      // nada disso pinta
 		} else if (areaMode) {
 			areaInput(kDown, kHeld);
+			pen = 3;
+		} else if (bucketMode && !dropper) {
+			bucketInput(kDown, kHeld);
 			pen = 3;
 		} else if (nodeMode) {
 			Layer *L = &layer[active];
@@ -1834,11 +1692,13 @@ int main(void)
 			if (pen == 3 && !(hidKeysHeld() & KEY_TOUCH)) pen = 0;
 
 			if (kUp & KEY_TOUCH) {
-				// suavizacao forte atrasa o traco: leva a ponta ate onde a caneta parou
-				if (pen == 2 && smoothing >= 2) {
-					segment(px, py, lx, ly);
-					sampAdd(lx, ly);
+				// suavizacao forte, corda e media atrasam o traco: leva a ponta ate
+				// onde a caneta parou
+				if (pen == 2 && (smoothing >= 2 || ropeLen || avgLen > 1)) {
+					strokeMove(lx, ly, penK);
+					sampAdd(lx, ly, speedSizeFactor(&toolBrush[0], penK));
 				}
+				if (pen == 2) strokeClose();
 				stroking = false;
 				if (pen == 4) shapeCommit();
 				if (pen == 2 && layer[active].kind == LK_VECTOR && !maskEdit) vectorCommit();
@@ -1884,15 +1744,25 @@ int main(void)
 							pathsDelete(mark);
 						}
 					}
+				} else if (!eraser && toolBrush[0].mix && !maskEdit && layer[active].kind == LK_VECTOR) {
+					lockWarn("Borrar s\xC3\xB3 em camada raster");
+					pen = 3;
 				} else if (pen == 0) {              // primeira amostra: so posiciona
 					px = vx + t.px / vz; py = vy + t.py / vz;
-					pen = 1; residual = 0;
+					pen = 1;
+					stabStart(px, py);
 				} else {
 					lx = vx + t.px / vz; ly = vy + t.py / vz;
 					// a primeira amostra e descartada: nao deixa a forte arrastar dela
 					float k = pen == 1 ? fmaxf(SMOOTH_K[smoothing], 0.6f) : SMOOTH_K[smoothing];
-					float nx = px + (lx - px) * k;
-					float ny = py + (ly - py) * k;
+					float nx, ny;
+					stabPush(lx, ly, k, ropeLen / vz, &nx, &ny);
+					u64 now = svcGetSystemTick();
+					if (pen == 2)
+						penK = speedPush(hypotf(t.px - rawX, t.py - rawY),
+						                 (now - penTick) / (float)SYSCLOCK_ARM11);
+					penTick = now;
+					rawX = t.px; rawY = t.py;
 					if (pen == 1) {
 						px = nx; py = ny; pen = 2;
 						undoPush();          // so aqui: toque de 1 frame nao vira passo
@@ -1900,19 +1770,21 @@ int main(void)
 						keepAlpha = !paintMask && layer[active].kind == LK_RASTER && layer[active].alphaLock;
 						paintSel = selFor(active, paintMask != NULL);
 						if (keepAlpha && eraser) lockWarn("Alfa bloqueado");
-						if (opacity < 255 || paintSel) strokeBegin();
-						stamp((int)px, (int)py);
-						sampN = 0; sampAdd(px, py);
+						brushUse(&toolBrush[eraser]);
+						speedReset();
+						penK = 0;
+						strokeOpen(px, py, penK);
+						sampN = 0; sampAdd(px, py, speedSizeFactor(&toolBrush[0], penK));
 					} else {
-						segment(px, py, nx, ny);
-						sampAdd(nx, ny);
+						strokeMove(nx, ny, penK);
+						sampAdd(nx, ny, speedSizeFactor(&toolBrush[0], penK));
 						px = nx; py = ny;
 					}
 				}
 			}
 		}
 		// a janela mudou com a caneta na tela: a de baixo nao recebe o resto
-		if ((menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : 0) != modal &&
+		if ((menuOpen ? 1 : picker ? 2 : shapeWin ? 3 : elemOpen ? 4 : brushScreen ? 5 : 0) != modal &&
 		    (hidKeysHeld() & KEY_TOUCH))
 			swallow = true;
 
@@ -1929,6 +1801,7 @@ int main(void)
 
 		vistaSync(!atHome && vz > 1,
 		          !atHome && !(hidKeysHeld() & KEY_TOUCH) && !drag && !grabbed && !padHeld);
+		if (!atHome) brushSync();
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
@@ -1940,6 +1813,9 @@ int main(void)
 		if (atHome) {
 			homeDrawTop(textBuf);
 			if (flashFrames > 0) C2D_DrawRectSolid(372, 4, 0.5f, 20, 8, UI_BAD);
+		} else if (brushScreen == BRS_STUDIO) {
+			studioDrawTop(textBuf);
+			if (lockFrames > 0) { lockFrames--; text(textBuf, lockMsg, 260, 8, 0.59f, UI_BAD); }
 		} else {
 			// previa de ate 264x198, acima da legenda
 			const float k = fminf(264.0f / CANVAS_W, 198.0f / CANVAS_H);
@@ -2066,7 +1942,7 @@ int main(void)
 		seen[0] = vx; seen[1] = vy; seen[2] = curX; seen[3] = curY; seen[4] = vz;
 		// o contorno da selecao anda e a transformacao muda: sempre redesenha
 		antFrame++;
-		if (atHome || vz <= 1 || moved || busyShown || ringFrames > 0 || areaOn || areaMode || xfMode ||
+		if (atHome || vz <= 1 || moved || busyShown || ringFrames > 0 || areaOn || areaMode || xfMode || brushScreen || bucketMode ||
 		    (hidKeysHeld() | hidKeysUp())) still = 0;
 		else if (still < 100) still++;
 		busyShown = false;
@@ -2077,6 +1953,8 @@ int main(void)
 			if (!playFile) homeDrawBottom(textBuf);
 		} else if (elemOpen) {
 			elemDraw(textBuf);
+		} else if (brushScreen) {
+			brushDraw(textBuf);
 		} else {
 			C2D_DrawRectSolid(-vx * vz, -vy * vz, 0.05f, CANVAS_W * vz, CANVAS_H * vz, UI_WHITE);
 			vistaScene = bot; vistaSceneW = SCR_W;
@@ -2084,6 +1962,7 @@ int main(void)
 			if (!picker && !shapeWin) {
 				if (xfMode) xformDraw(textBuf);
 				else        areaDraw(textBuf);
+				if (bucketMode) bucketDraw(textBuf);
 			}
 			if (pen == 4) {
 				Path p;
@@ -2093,7 +1972,7 @@ int main(void)
 				}
 			}
 			// anel de espessura: onde a caneta aperta o canvas
-			if (!selMode && !nodeMode && !menuOpen && !picker && !shapeWin && !dropper &&
+			if (!selMode && !nodeMode && !menuOpen && !picker && !shapeWin && !dropper && !bucketMode &&
 			    pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
 				hidTouchRead(&t);
@@ -2157,8 +2036,10 @@ int main(void)
 	if (!atHome) xformFinish();
 	if (healthy && !atHome && projDirty) projDoSave();   // saida pelo menu HOME
 
+	brushFini();
 	vistaFini();
 	meshFini();
+	romfsExit();
 	C2D_Fini();
 	C3D_Fini();
 	gfxExit();

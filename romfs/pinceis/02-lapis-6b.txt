@@ -1,0 +1,7 @@
+nome=Lápis 6B
+dureza=20
+espacamento=14
+grao=grao-papel.png
+profundidade=75
+vel_opacidade=-20
+vel_tamanho=20

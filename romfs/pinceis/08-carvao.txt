@@ -1,0 +1,8 @@
+nome=Carvão
+forma=ponta
+ponta=ponta-carvao.png
+rotacao=aleatoria
+espacamento=12
+grao=grao-papel.png
+profundidade=70
+fluxo=90

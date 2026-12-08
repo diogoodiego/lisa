@@ -12,6 +12,9 @@
 //   "MASK" a mascara dele, um byte por pixel (so se houver)
 //   "PATH" u16 caminhos; cada um: u16 nos, u8 largura, u32 cor, u8 flags,
 //          u8 espessura variavel, os nos e, se variavel, u16 por no
+//   "BRSH" u8 pinceis; cada um: u16 tamanho e o texto chave=valor
+//          (depois do DOC, so se algum caminho nao usa o simples)
+//   "PBRS" u16 caminhos, um byte por caminho do ultimo PATH: 0 e o simples
 //
 // v1 (so leitura): as camadas em sequencia, sem blocos, e no fim o que versoes
 // antigas ignoravam (bloqueio, ocultas, espessura por no).
@@ -82,12 +85,36 @@ static size_t pathsBytes(const Layer *L)
 	return len;
 }
 
+static bool layerBrushed(const Layer *L)
+{
+	for (int k = 0; k < L->paths; k++)
+		if (pathBrush(&L->path[k]) != &BRUSH_PLAIN) return true;
+	return false;
+}
+
 // O documento aberto em v2 (malloc), com `act` como camada ativa.
 static u8 *docSerialize(int act, size_t *lenOut)
 {
 	size_t pix = (size_t)CANVAS_W * CANVAS_H * 4;
 	size_t len = 8 + 6;
+
+	// so os pinceis em uso vao para o arquivo, renumerados
+	u8  remap[DOC_BRUSHES + 1] = { 0 }, used[DOC_BRUSHES];
+	int nUsed = 0;
+	for (int i = 0; i < doc.n; i++)
+		for (int k = 0; k < layer[i].paths; k++) {
+			const Path *pa = &layer[i].path[k];
+			if (pathBrush(pa) == &BRUSH_PLAIN || remap[pa->brush]) continue;
+			used[nUsed] = pa->brush - 1;
+			remap[pa->brush] = ++nUsed;
+		}
+	char text[BRUSH_TEXT];
+	size_t brshLen = 1;
+	for (int i = 0; i < nUsed; i++) brshLen += 2 + brushFormat(&docBrush[used[i]], text, sizeof text);
+	if (nUsed) len += 8 + brshLen;
+
 	for (int i = 0; i < doc.n; i++) {
+		if (layer[i].kind == LK_VECTOR && layerBrushed(&layer[i])) len += 8 + 2 + layer[i].paths;
 		len += 8 + 5 + strlen(layer[i].name);
 		len += 8 + (layer[i].kind == LK_VECTOR ? pathsBytes(&layer[i]) : pix);
 		if (layer[i].mask) len += 8 + pix / 4;
@@ -101,6 +128,17 @@ static u8 *docSerialize(int act, size_t *lenOut)
 	p_u16(p, CANVAS_W); p_u16(p + 2, CANVAS_H);
 	p[4] = doc.n; p[5] = act;
 	p += 6;
+
+	if (nUsed) {
+		putTag(&p, "BRSH", brshLen);
+		*p++ = nUsed;
+		for (int i = 0; i < nUsed; i++) {
+			size_t n = brushFormat(&docBrush[used[i]], text, sizeof text);
+			p_u16(p, n);
+			memcpy(p + 2, text, n);
+			p += 2 + n;
+		}
+	}
 
 	for (int i = 0; i < doc.n; i++) {
 		const Layer *L = &layer[i];
@@ -139,6 +177,12 @@ static u8 *docSerialize(int act, size_t *lenOut)
 			putNodes(&p, pa);
 			for (int j = 0; var && j < pa->count; j++, p += 2) p_u16(p, pa->n[j].w);
 		}
+		if (layerBrushed(L)) {
+			putTag(&p, "PBRS", 2 + L->paths);
+			p_u16(p, L->paths); p += 2;
+			for (int k = 0; k < L->paths; k++)
+				*p++ = pathBrush(&L->path[k]) == &BRUSH_PLAIN ? 0 : remap[L->path[k].brush];
+		}
 	}
 	*lenOut = len;
 	return raw;
@@ -162,7 +206,24 @@ static bool getPathBlock(const u8 *p, const u8 *end, Layer *L)
 	return true;
 }
 
-static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int *act)
+// Um bloco BRSH em `table` (DOC_BRUSHES lugares).
+static bool getBrushes(const u8 *p, const u8 *end, Brush *table, int *n)
+{
+	if (end - p < 1 || *p > DOC_BRUSHES) return false;
+	int count = *p++;
+	for (int i = 0; i < count; i++) {
+		if (end - p < 2) return false;
+		size_t len = g_u16(p); p += 2;
+		if (len > (size_t)(end - p)) return false;
+		brushParse((const char *)p, len, &table[i]);
+		p += len;
+	}
+	*n = count;
+	return true;
+}
+
+static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int *act,
+                    Brush *table, int *brushes)
 {
 	size_t pix = (size_t)h->w * h->h * 4;
 	int  n = 0;
@@ -192,6 +253,15 @@ static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int
 			memcpy(nl[n].name, d + 5, d[4]);
 			filled = false;
 			n++;
+		} else if (!memcmp(tag, "BRSH", 4)) {
+			if (n || *brushes || !getBrushes(d, d + len, table, brushes)) return false;
+		} else if (!memcmp(tag, "PBRS", 4)) {
+			if (!n || !filled || nl[n - 1].kind != LK_VECTOR || len < 2 ||
+			    g_u16(d) != nl[n - 1].paths || len < 2u + nl[n - 1].paths) return false;
+			for (int k = 0; k < nl[n - 1].paths; k++) {
+				if (d[2 + k] > *brushes) return false;
+				nl[n - 1].path[k].brush = d[2 + k];
+			}
 		} else if (!memcmp(tag, "PIXL", 4)) {
 			if (filled || nl[n - 1].kind != LK_RASTER || len != pix) return false;
 			memcpy(nl[n - 1].px, d, pix);
@@ -258,9 +328,15 @@ static bool docParse(const u8 *raw, size_t len, const ProjHdr *h)
 	Layer nl[LAYER_MAX];
 	memset(nl, 0, sizeof nl);
 	int  act = h->active;
+	static Brush table[DOC_BRUSHES];
+	int  brushes = 0;
 	bool ok = h->ver == 1 ? parseV1(raw, raw + len, h, nl)
-	                      : parseV2(raw, raw + len, h, nl, &act);
+	                      : parseV2(raw, raw + len, h, nl, &act, table, &brushes);
 	ok = ok && docInstall(nl, h->w, h->h, h->n, act);
+	if (ok) {
+		memcpy(docBrush, table, brushes * sizeof(Brush));
+		docBrushN = brushes;
+	}
 	if (!ok) {
 		for (int i = 0; i < LAYER_MAX; i++) layerFree(&nl[i]);
 		return false;

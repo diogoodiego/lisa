@@ -38,6 +38,7 @@ static void areaEnter(void)
 {
 	closeWindows();
 	leaveMove();
+	bucketLeave();
 	dropper = false;
 	areaMode = true;
 	areaSheet = false;

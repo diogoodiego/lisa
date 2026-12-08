@@ -1,0 +1,6 @@
+nome=Nanquim
+dureza=85
+espacamento=8
+vel_tamanho=-65
+afinar_inicio=12
+afinar_fim=18

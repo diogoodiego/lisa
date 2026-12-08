@@ -35,6 +35,7 @@ typedef struct {
 	bool  filled;    // so vale com closed
 	u8    group;     // 0 = solto; mesmo numero = mesmo grupo, sempre vizinhos
 	bool  locked;    // bloqueado: o toque no canvas passa por ele
+	u8    brush;     // 0 = o simples; senao, um da tabela do documento
 } Path;
 
 // ------------------------------------------------- espessura por no
@@ -211,6 +212,7 @@ static bool pathFit(Path *p, const float *x, const float *y, int n,
 	p->filled = false;
 	p->group = 0;
 	p->locked = false;
+	p->brush = 0;
 	return true;
 }
 
@@ -681,6 +683,7 @@ static bool shapeBuild(Path *p, int kind, float x0, float y0, float x1, float y1
 	p->closed = kind != SH_LINE; p->filled = false;
 	p->group = 0;
 	p->locked = false;
+	p->brush = 0;
 	return true;
 }
 

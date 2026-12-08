@@ -1116,6 +1116,8 @@ static void testLiquify(void)
 	areaDrop();
 }
 
+#include "teste-pincel.h"
+
 int main(void)
 {
 	CHECK(docFresh(320, 240, 3));     // antes de tudo: aloca os buffers
@@ -1142,6 +1144,7 @@ int main(void)
 	testWarp();
 	testFloat();
 	testLiquify();
+	testPincel();
 	testLimits();
 
 	// solta tudo, para o LeakSanitizer valer

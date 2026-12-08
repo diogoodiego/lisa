@@ -1,0 +1,10 @@
+nome=Aquarela
+dureza=75
+espacamento=12
+fluxo=10
+acumula=1
+borda_molhada=100
+grao=grao-papel.png
+profundidade=45
+var_matiz=2
+var_valor=5

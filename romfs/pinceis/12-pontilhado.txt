@@ -1,0 +1,6 @@
+nome=Pontilhado
+forma=ponta
+ponta=ponta-pontos.png
+rotacao=aleatoria
+espacamento=45
+dispersao=35

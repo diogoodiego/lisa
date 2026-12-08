@@ -1,0 +1,7 @@
+nome=Giz
+forma=ponta
+ponta=ponta-giz.png
+rotacao=aleatoria
+espacamento=18
+grao=grao-tela.png
+profundidade=38

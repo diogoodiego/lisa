@@ -1,0 +1,6 @@
+nome=Misturar
+dureza=40
+espacamento=10
+mistura=60
+tinta=30
+fluxo=70

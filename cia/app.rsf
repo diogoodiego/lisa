@@ -1,3 +1,6 @@
+RomFs:
+  RootPath                : $(APP_ROMFS)
+
 BasicInfo:
   Title                   : 3dsilu
   ProductCode             : CTR-P-3DSI

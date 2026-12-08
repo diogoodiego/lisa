@@ -24,5 +24,5 @@ function Run($exe) {
 & (Join-Path $here 'assets.ps1')
 Run bannertool.exe makebanner -i "$here\banner.png" -a "$here\silencio.wav" -o $banner
 Run bannertool.exe makesmdh -s 3dsilu -l '3dsilu - ilustracao' -p diogoodiego -i "$here\icon.png" -o $smdh
-Run makerom.exe -f cia -o "$root\3dsilu.cia" -elf "$root\3dsilu.elf" -rsf "$here\app.rsf" -icon $smdh -banner $banner -exefslogo -target t
+Run makerom.exe -f cia -o "$root\3dsilu.cia" -elf "$root\3dsilu.elf" -rsf "$here\app.rsf" -icon $smdh -banner $banner -exefslogo -target t "-DAPP_ROMFS=$root\romfs"
 Get-Item "$root\3dsilu.cia" | Select-Object Name, Length

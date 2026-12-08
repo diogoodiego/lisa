@@ -1,0 +1,5 @@
+nome=Pincel chato
+forma=chata
+angulo=40
+dureza=80
+espacamento=6

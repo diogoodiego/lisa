@@ -239,6 +239,16 @@ static u32 composePaper(size_t at)
 	return c >> 8;
 }
 
+// As camadas visiveis no pixel `at`, sem o papel: o que o borrar le.
+static u32 composeClear(size_t at)
+{
+	u32 c = 0;
+	for (int i = 0; i < doc.n; i++)
+		if (layerSeen(i))
+			c = blendOver(c, layer[i].px[at], layerAlpha(i, clipBase(i), at), layer[i].blend);
+	return c;
+}
+
 static u32 pickColor(int x, int y)
 {
 	return composePaper((size_t)y * CANVAS_W + x);

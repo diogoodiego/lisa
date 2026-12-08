@@ -1,0 +1,10 @@
+nome=Pastel seco
+forma=ponta
+ponta=ponta-pastel.png
+rotacao=traco
+espacamento=12
+grao=grao-tela.png
+profundidade=45
+fluxo=45
+acumula=1
+var_valor=6

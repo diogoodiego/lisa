@@ -528,6 +528,24 @@ O pincel de hoje é uma máscara redonda pré-calculada (`buildMask`) com
 dureza fixa. Esta fase transforma isso num motor de pincel. Pode começar logo
 depois da fase 0: não depende de camadas nem de seleção.
 
+**Feita em 8/12/2026, menos a 3.9.** Testada no PC (`make test`) e no
+emulador; falta o console. O texto abaixo é o plano. O que ficou diferente dele:
+
+- **3.1** — o pincel guarda o nome das imagens, não os ponteiros, e o caminho
+  vetorial aponta para uma tabela de pincéis gravada no próprio desenho (até 32
+  diferentes), não para a biblioteca. O motor saiu de `main.c` para
+  `tinta.h`; o Redondo desenha pixel a pixel como antes.
+- **3.2** — são 15 embutidos além do Redondo: os 12 do plano, mais aquarela,
+  misturar e borrar. A borracha tem o próprio pincel.
+- **3.3** — são cinco abas (a quinta é **Mistura**).
+- **3.4** — a faixa de velocidade (60 a 600 px/s de tela) é um chute: falta
+  calibrar no console. No vetor, a espessura por velocidade vira espessura por
+  nó; a opacidade por velocidade se perde.
+- **3.6** — só em camada raster.
+- **3.8** — o balde entra pelo menu, como a seleção. Não preenche camada
+  vetorial nem máscara.
+- **3.9** — não feita.
+
 ### 3.1 Motor de pincel paramétrico
 
 ```c
