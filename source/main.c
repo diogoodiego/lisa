@@ -18,6 +18,7 @@
 #include "desfazer.h"
 #include "formato.h"
 #include "limites.h"
+#include "ops.h"
 #include "ui.h"
 #include <sys/stat.h>
 
@@ -62,6 +63,8 @@ static const float HX[8] = { 0, .5f, 1, 1, 1, .5f, 0, 0 }, HY[8] = { 0, 0, 0, .5
 // Traco translucido: cada pixel compoe UMA vez sobre o estado anterior ao
 // traco, com a maior cobertura vista. Senao as estampas se somam e escurecem.
 static bool stroking;
+static u8  *paintMask;                // o traco vai para esta mascara
+static bool keepAlpha;                // alfa bloqueado: so a cor muda
 static bool eraser, picker;
 static RefImage ref;
 static int  idleFrames;
@@ -93,11 +96,11 @@ static bool layerShut(int i)
 	return layer[i].locked || layer[i].hidden;
 }
 
-// A tela cabe tres camadas por vez: a janela acompanha a ativa.
-static int layerWindow(int *first)
+// As `max` camadas que a tela de cima mostra, com a ativa sempre entre elas.
+static int layerWindow(int max, int *first)
 {
-	int shown = doc.n < 3 ? doc.n : 3;
-	int f = active - 1;
+	int shown = doc.n < max ? doc.n : max;
+	int f = active - shown / 2;
 	if (f > doc.n - shown) f = doc.n - shown;
 	*first = f < 0 ? 0 : f;
 	return shown;
@@ -161,6 +164,12 @@ static void buildMask(int r)
 static inline u32 paintPixel(u32 d, u32 a)
 {
 	u32 ia = 255 - a, da = d & 0xFF;
+	if (keepAlpha) {
+		if (eraser || !da) return d;
+		return RGBA8((((brushRGB >> 16) & 0xFF) * a + (d >> 24) * ia) / 255,
+		             (((brushRGB >>  8) & 0xFF) * a + ((d >> 16) & 0xFF) * ia) / 255,
+		             ((brushRGB & 0xFF) * a + ((d >> 8) & 0xFF) * ia) / 255, da);
+	}
 	if (eraser) return (d & ~0xFFu) | (da * ia / 255);
 	u32 keep = da * ia / 255, out = a + keep;
 	if (!out) return d;
@@ -173,6 +182,16 @@ static inline u32 paintPixel(u32 d, u32 a)
 static inline void plot(int x, int y, u32 a)
 {
 	size_t i = (size_t)y * CANVAS_W + x;
+	if (paintMask) {                       // o pincel esconde, a borracha mostra
+		u32 under = paintMask[i];
+		if (stroking) {
+			if (a <= strokeCov[i]) return;
+			strokeCov[i] = a;
+			under = ((const u8 *)strokeBase)[i];
+		}
+		paintMask[i] = ((eraser ? 255 : 0) * a + under * (255 - a)) / 255;
+		return;
+	}
 	if (!stroking) {
 		canvas[i] = paintPixel(canvas[i], a);
 		return;
@@ -185,7 +204,8 @@ static inline void plot(int x, int y, u32 a)
 static void strokeBegin(void)
 {
 	size_t n = (size_t)CANVAS_W * CANVAS_H;
-	memcpy(strokeBase, canvas, n * 4);
+	if (paintMask) memcpy(strokeBase, paintMask, n);
+	else           memcpy(strokeBase, canvas, n * 4);
 	memset(strokeCov, 0, n);
 	stroking = true;
 }
@@ -200,6 +220,7 @@ static void stamp(int cx, int cy)
 	int ex = (x0 + dim > CANVAS_W) ? CANVAS_W - x0 : dim;
 	int ey = (y0 + dim > CANVAS_H) ? CANVAS_H - y0 : dim;
 	if (sx >= ex || sy >= ey) return;
+	docDirty(x0 + sx, y0 + sy, x0 + ex, y0 + ey);
 
 	for (int y = sy; y < ey; y++) {
 		const u8 *mrow = mask + y * MASK_DIM;
@@ -374,6 +395,7 @@ static void clearLayer(void)
 {
 	memset(canvas, 0, (size_t)CANVAS_W * CANVAS_H * 4);   // transparente
 	layer[active].thumbDirty = true;
+	docDirtyAll();
 }
 
 // "Limpar camada": um passo de desfazer. Na vetorial tem que guardar a lista,
@@ -382,6 +404,7 @@ static bool layerWipe(void)
 {
 	Layer *L = &layer[active];
 	if (layerShut(active)) return false;
+	maskEdit = false;                      // limpa o desenho, nao a mascara
 	if (L->kind == LK_VECTOR) {
 		if (!L->paths || !undoPushList()) return false;
 		for (int i = 0; i < L->paths; i++) pathFree(&L->path[i]);
@@ -392,23 +415,6 @@ static bool layerWipe(void)
 		clearLayer();
 		undoFlush();
 	}
-	return true;
-}
-
-// Troca a camada ativa com a vizinha de cima (dir > 0) ou de baixo. Tudo que
-// aponta camada pelo numero acompanha, inclusive o historico.
-static bool layerShift(int dir)
-{
-	int a = active, b = active + (dir > 0 ? 1 : -1);
-	if (b < 0 || b >= doc.n) return false;
-	undoFlush();
-	Layer t = layer[a]; layer[a] = layer[b]; layer[b] = t;
-	layer[a].thumbDirty = layer[b].thumbDirty = true;
-	undoSwapLayers(a, b);
-	if      (moveFrom == a) moveFrom = b;
-	else if (moveFrom == b) moveFrom = a;
-	setActive(b);
-	projDirty = tlPending = true;
 	return true;
 }
 
@@ -443,13 +449,17 @@ static void segmentTaper(float x0, float y0, float x1, float y1, float wa, float
 	residual = t - len;
 }
 
-static void bakePath(int li, const Path *p)
+// `m` nulo assa nos pixels da camada; senao, esconde aquele trecho da mascara.
+static void bakePath(int li, const Path *p, u8 *m)
 {
 	if (p->count < 2) return;
 
 	int   sR = brushR; u32 sC = brushRGB; bool sE = eraser; u32 *sCv = canvas;
 	int   sO = opacity; bool sS = stroking;
 	float sRes = residual;
+	u8   *sM = paintMask; bool sK = keepAlpha;
+	paintMask = m;
+	keepAlpha = !m && layer[li].kind == LK_RASTER && layer[li].alphaLock;
 
 	brushR = p->width / 2;
 	if (brushR < 1)     brushR = 1;
@@ -494,6 +504,7 @@ static void bakePath(int li, const Path *p)
 
 	brushR = sR; brushRGB = sC; eraser = sE; canvas = sCv; residual = sRes;
 	opacity = sO; stroking = sS;
+	paintMask = sM; keepAlpha = sK;
 	buildMask(brushR);
 }
 
@@ -539,9 +550,10 @@ static void bakeLayer(int li)
 	busyBegin();
 	memset(layer[li].px, 0, (size_t)CANVAS_W * CANVAS_H * 4);
 	layer[li].thumbDirty = true;
-	if (li != active) vistaInvalidate();
+	if (li == active) docDirtyAll();
+	else              vistaInvalidate();
 	for (int i = 0; i < layer[li].paths; i++) {
-		bakePath(li, &layer[li].path[i]);
+		bakePath(li, &layer[li].path[i], NULL);
 		busyTick();
 	}
 }
@@ -575,10 +587,11 @@ static void editBaseBuild(void)
 	busyBegin();
 	memset(L->px, 0, (size_t)CANVAS_W * CANVAS_H * 4);
 	for (int i = 0; i < L->paths; i++) {
-		if (!inEdit(L, i)) bakePath(active, &L->path[i]);
+		if (!inEdit(L, i)) bakePath(active, &L->path[i], NULL);
 		busyTick();
 	}
 	memcpy(editBase, L->px, (size_t)CANVAS_W * CANVAS_H * 4);   // a camada sem o editado
+	docDirtyAll();
 	editDirty = true;
 }
 
@@ -587,7 +600,8 @@ static void editLive(void)
 	Layer *L = &layer[active];
 	memcpy(L->px, editBase, (size_t)CANVAS_W * CANVAS_H * 4);
 	for (int i = 0; i < L->paths; i++)
-		if (inEdit(L, i)) bakePath(active, &L->path[i]);
+		if (inEdit(L, i)) bakePath(active, &L->path[i], NULL);
+	docDirtyAll();
 	L->thumbDirty = true;
 	editDirty = false;
 }
@@ -897,6 +911,56 @@ static bool undoDeepSelfTest(void)
 	return ok;
 }
 
+// Na mascara o pincel esconde e a borracha mostra, sem tocar nos pixels.
+static bool maskSelfTest(void)
+{
+	int  sr = brushR; u32 sc = brushRGB; bool se = eraser;
+	setActive(0); clearLayer();
+	eraser = false; brushRGB = 0x000000; brushR = 8; buildMask(brushR);
+	stamp(50, 50);
+	u32 h = layerHash(0);
+	size_t at = 50 * CANVAS_W + 50;
+
+	bool ok = !opMaskNew() && maskEdit;
+	if (ok) {
+		u8 *m = layer[0].mask;
+		undoPush(); paintMask = m; stamp(50, 50); paintMask = NULL; undoFlush();
+		ok = m[at] == 0 && layerHash(0) == h && pickColor(50, 50) == 0xFFFFFF;
+		eraser = true;
+		undoPush(); paintMask = m; stamp(50, 50); paintMask = NULL; undoFlush();
+		ok = ok && m[at] == 255 && pickColor(50, 50) == 0x000000;
+		undoDo();
+		ok = ok && layer[0].mask[at] == 0;
+		undoDo(); undoDo();                    // o traco e a criacao
+		ok = ok && !layer[0].mask;
+	}
+
+	brushR = sr; brushRGB = sc; eraser = se; buildMask(brushR);
+	undoClear();
+	clearLayer();
+	return ok;
+}
+
+// Com o alfa bloqueado a tinta so troca a cor do que ja existe.
+static bool alphaLockSelfTest(void)
+{
+	int  sr = brushR, so = opacity; u32 sc = brushRGB; bool se = eraser;
+	setActive(0); clearLayer();
+	eraser = false; opacity = 255; brushRGB = 0x000000; brushR = 8; buildMask(brushR);
+	stamp(50, 50);
+	keepAlpha = true;
+	brushRGB = 0xFF0000;
+	stamp(50, 50); stamp(150, 50);
+	bool ok = canvas[50 * CANVAS_W + 50] == RGBA8(255, 0, 0, 255) && !canvas[50 * CANVAS_W + 150];
+	eraser = true;
+	stamp(50, 50);
+	ok = ok && canvas[50 * CANVAS_W + 50] == RGBA8(255, 0, 0, 255);
+	keepAlpha = false;
+	brushR = sr; opacity = so; brushRGB = sc; eraser = se; buildMask(brushR);
+	clearLayer();
+	return ok;
+}
+
 // Cinco camadas num tamanho que nao e o da tela: desenha, grava em v2 na
 // memoria, abre de volta e compara.
 static bool docSelfTest(void)
@@ -904,9 +968,13 @@ static bool docSelfTest(void)
 	int limit = doc.limit;
 	doc.limit = 5;
 	// a quinta entra depois; uma sexta passaria do limite
-	bool grew = docFresh(200, 150, 4) && layerSetKind(&layer[3], LK_RASTER) &&
-	            docAddLayer(LK_VECTOR) && !docAddLayer(LK_RASTER);
+	bool grew = docFresh(200, 150, 4) && layerSetKind(&layer[3], LK_RASTER);
+	if (grew) {
+		setActive(3);
+		grew = !opNew(LK_VECTOR) && opNew(LK_RASTER) != NULL && doc.n == 5;
+	}
 	doc.limit = limit;
+	undoClear();
 	if (!grew) return false;
 	for (int i = 0; i < 4; i++) {
 		setActive(i);
@@ -1043,8 +1111,9 @@ static void vectorCommit(void)
 
 static bool shapeCurrent(Path *p)
 {
+	// na mascara a cor nao conta: a previa sai em cinza
 	if (!shapeBuild(p, tool, sx0, sy0, sx1, sy1, (u8)(brushR * 2),
-	                brushRGB | ((u32)(255 - opacity) << 24))) return false;
+	                (maskEdit ? 0x808080 : brushRGB) | ((u32)(255 - opacity) << 24))) return false;
 	if (shapeFilled && p->closed) p->filled = true;
 	return true;
 }
@@ -1056,10 +1125,13 @@ static void shapeCommit(void)
 	Path p;
 	if (fabsf(sx1 - sx0) < 3 && fabsf(sy1 - sy0) < 3) return;      // so um toque
 	Layer *L = &layer[active];
-	if (L->kind == LK_VECTOR && L->paths >= PATHS_MAX) return;
+	if (L->kind == LK_VECTOR && !maskEdit && L->paths >= PATHS_MAX) return;
 	if (!shapeCurrent(&p)) return;
 	undoPush();
-	if (L->kind == LK_VECTOR) {
+	if (maskEdit && L->mask) {
+		bakePath(active, &p, L->mask);
+		pathFree(&p);
+	} else if (L->kind == LK_VECTOR) {
 		pathsTrim();
 		L->path[L->paths++] = p;
 		L->pathsHi = L->paths;
@@ -1068,7 +1140,7 @@ static void shapeCommit(void)
 		selPath = L->paths - 1;
 		curX = sx1; curY = sy1;
 	} else {
-		bakePath(active, &p);
+		bakePath(active, &p, NULL);
 		pathFree(&p);
 	}
 }
@@ -1086,6 +1158,7 @@ static void moveEnter(void)
 	if (li < 0) li = active;
 	if (li != active) { moveFrom = active; setActive(li); }
 	selMode = true; fromShape = false; dropper = false;
+	maskEdit = false;
 	selPath = nodeIdx = -1;
 	hand = false;
 	// o cursor nasce no meio do que esta a vista, para ela nao pular
@@ -1217,9 +1290,42 @@ static void svgTaper(FILE *f, const Path *p)
 	fprintf(f, "\"/>\n");
 }
 
-// So as camadas vetoriais: a raster e rascunho e nao tem como virar curva.
+// A mascara (e o recorte) de uma camada como imagem dentro do SVG: o quanto
+// aparece de cada pixel vira o brilho dele.
+static bool svgMask(FILE *f, int li)
+{
+	size_t n = (size_t)CANVAS_W * CANVAS_H, len = 0;
+	u32 *gray = (u32 *)malloc(n * 4);
+	if (!gray) return false;
+	int base = clipBase(li);
+	for (size_t k = 0; k < n; k++) {
+		u32 v = layer[li].mask ? layer[li].mask[k] : 255;
+		if (base >= 0) v = v * ownAlpha(&layer[base], k) / 255;
+		u8 *d = (u8 *)&gray[k];
+		d[0] = d[1] = d[2] = v; d[3] = 255;
+	}
+	u8 *png = pngEncode((const u8 *)gray, CANVAS_W, CANVAS_H, &len);
+	free(gray);
+	if (!png) return false;
+	fprintf(f, "<mask id=\"m%d\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"%d\" "
+	           "height=\"%d\">\n<image width=\"%d\" height=\"%d\" "
+	           "xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"data:image/png;base64,",
+	        li, CANVAS_W, CANVAS_H, CANVAS_W, CANVAS_H);
+	base64Write(f, png, len);
+	fprintf(f, "\"/>\n</mask>\n");
+	free(png);
+	return true;
+}
+
+// So as camadas vetoriais: a raster e rascunho e nao tem como virar curva. A
+// camada com opacidade, modo, mascara ou recorte vai num grupo que os leva.
 static bool exportSVG(void)
 {
+	static const char *css[BL_N] = {
+		"normal", "multiply", "screen", "overlay", "darken", "lighten", "plus-lighter",
+		"difference", "soft-light", "hard-light", "color-burn", "color-dodge", "hue",
+		"saturation", "color", "luminosity",
+	};
 	char path[64];
 	if (!freeName(path, sizeof path, "svg")) return false;
 	FILE *f = fopen(path, "w");
@@ -1227,8 +1333,19 @@ static bool exportSVG(void)
 
 	fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" "
 	           "viewBox=\"0 0 %d %d\">\n", CANVAS_W, CANVAS_H, CANVAS_W, CANVAS_H);
+	bool whole = true;
 	for (int i = 0; i < doc.n; i++) {
-		if (layer[i].kind != LK_VECTOR || layer[i].hidden) continue;
+		if (layer[i].kind != LK_VECTOR || !layerSeen(i)) continue;
+		bool masked = layer[i].mask || clipBase(i) >= 0;
+		bool group = masked || layer[i].opacity != 255 || layer[i].blend;
+		if (masked && !svgMask(f, i)) { whole = false; break; }
+		if (group) {
+			fprintf(f, "<g");
+			if (masked) fprintf(f, " mask=\"url(#m%d)\"", i);
+			if (layer[i].opacity != 255) fprintf(f, " opacity=\"%.2f\"", layer[i].opacity / 255.0);
+			if (layer[i].blend) fprintf(f, " style=\"mix-blend-mode:%s\"", css[layer[i].blend]);
+			fprintf(f, ">\n");
+		}
 		for (int k = 0; k < layer[i].paths; k++) {
 			const Path *p = &layer[i].path[k];
 			bool taper = pathVariable(p), fill = p->closed && p->filled;
@@ -1262,9 +1379,10 @@ static bool exportSVG(void)
 			if (p->rgba >> 24) fprintf(f, " opacity=\"%.2f\"", alpha);
 			fprintf(f, "/>\n");
 		}
+		if (group) fprintf(f, "</g>\n");
 	}
 	fprintf(f, "</svg>\n");
-	bool ok = !ferror(f);
+	bool ok = whole && !ferror(f);
 	ok = (fclose(f) == 0) && ok;
 	if (!ok) remove(path);
 	return ok;
@@ -1317,34 +1435,6 @@ static void smoothSet(int n)
 // ------------------------------------------------------------- menu
 
 static bool menuOpen;
-
-static bool layerEmpty(int li)
-{
-	if (layer[li].kind == LK_VECTOR) return layer[li].paths == 0;
-	for (int i = 0; i < CANVAS_W * CANVAS_H; i++)
-		if (layer[li].px[i] & 0xFF) return false;
-	return true;
-}
-
-// So camada vazia muda de tipo, para nada se perder. O historico vai junto:
-// uma entrada de um tipo aplicada na camada de outro apagaria o desenho.
-static bool layerToggleKind(void)
-{
-	if (layerShut(active) || !layerEmpty(active)) return false;
-	undoClear();
-	pathsClear(active);
-	if (!layerSetKind(&layer[active], layer[active].kind == LK_VECTOR ? LK_RASTER : LK_VECTOR))
-		return false;
-	vistaInvalidate();
-	projDirty = true;
-	return true;
-}
-
-static void layerToggleLock(void)
-{
-	layer[active].locked = !layer[active].locked;
-	projDirty = true;
-}
 
 #include "vista.h"
 #include "home.h"
@@ -1401,6 +1491,8 @@ int main(void)
 	if (healthy) healthy = shapeSelfTest();
 	if (healthy) healthy = undoSelfTest();
 	if (healthy) healthy = undoDeepSelfTest();
+	if (healthy) healthy = maskSelfTest();
+	if (healthy) healthy = alphaLockSelfTest();
 	if (healthy) healthy = docSelfTest();
 	projDirty = tlPending = false;   // os autotestes mexem no desfazer, nao no desenho
 	busyRT = bot;             // daqui em diante o trabalho demorado mostra spinner
@@ -1721,7 +1813,8 @@ int main(void)
 				}
 				stroking = false;
 				if (pen == 4) shapeCommit();
-				if (pen == 2 && layer[active].kind == LK_VECTOR) vectorCommit();
+				if (pen == 2 && layer[active].kind == LK_VECTOR && !maskEdit) vectorCommit();
+				paintMask = NULL; keepAlpha = false;
 				pen = 0;                     // no release as coordenadas mentem
 			} else if (healthy && pen != 3 && (kHeld & KEY_TOUCH)) {
 				touchPosition t;
@@ -1750,7 +1843,7 @@ int main(void)
 						sx1 = x; sy1 = y;
 						if (kHeld & KEY_R) shapeLock(tool, sx0, sy0, &sx1, &sy1);
 					}
-				} else if (eraser && layer[active].kind == LK_VECTOR) {
+				} else if (eraser && layer[active].kind == LK_VECTOR && !maskEdit) {
 					// borracha em vetor apaga o caminho inteiro sob a caneta;
 					// como no pincel, a primeira amostra e descartada
 					if (!(kDown & KEY_TOUCH)) {
@@ -1775,6 +1868,9 @@ int main(void)
 					if (pen == 1) {
 						px = nx; py = ny; pen = 2;
 						undoPush();          // so aqui: toque de 1 frame nao vira passo
+						paintMask = maskEdit ? layer[active].mask : NULL;
+						keepAlpha = !paintMask && layer[active].kind == LK_RASTER && layer[active].alphaLock;
+						if (keepAlpha && eraser) lockWarn("Alfa bloqueado");
 						if (opacity < 255) strokeBegin();
 						stamp((int)px, (int)py);
 						sampN = 0; sampAdd(px, py);
@@ -1794,6 +1890,7 @@ int main(void)
 		if ((nodeMode || drag) && editDirty) editLive();
 		// o traco raster vira passo do desfazer quando a caneta sai
 		if (!(hidKeysHeld() & KEY_TOUCH)) undoFlush();
+		if (!menuOpen) clCommit();
 		// time-lapse: um quadro por acao, so quando ela terminou
 		if (tlPending && !atHome && pen != 2 && !drag && !grabbed && !padHeld && !(kHeld & KEY_TOUCH)) {
 			tlCapture();
@@ -1825,24 +1922,38 @@ int main(void)
 			}
 			if (elemOpen) elemDrawTop(k);
 
-			// coluna: camadas, pincel, referencia
-			int first, shown = layerWindow(&first);
+			// coluna: camadas, pincel, referencia. Ate tres, miniaturas grandes
+			// com a referencia embaixo; acima disso, ate seis menores.
+			bool many = doc.n > 3;
+			int first, shown = layerWindow(many ? 6 : 3, &first);
+			float tw_ = many ? 36 : 48, th_ = many ? 27 : 36, step = many ? 31 : 42;
 			for (int s = 0; s < shown; s++) {
 				int   i = first + s;
-				float ty = 6.0f + (shown - 1 - s) * 42.0f;
-				uiRound(272, ty - 2, 52, 40, 4, i == active ? UI_ACCENT : UI_SURF2, 0.1f);
-				C2D_DrawRectSolid(274, ty, 0.2f, 48, 36, UI_WHITE);
-				thumbDraw(i, 274, ty, 0.3f, 0.6f);
-				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, 331, ty + 11, UI_MUTED, 0.3f);
+				float tx = 274 + (clipBase(i) >= 0 ? 8 : 0);       // recortada: recuada
+				float ty = (many ? 4.0f : 6.0f) + (shown - 1 - s) * step;
+				uiRound(tx - 2, ty - 2, tw_ + 4, th_ + 4, 4, i == active ? UI_ACCENT : UI_SURF2, 0.1f);
+				C2D_DrawRectSolid(tx, ty, 0.2f, tw_, th_, UI_WHITE);
+				thumbDraw(i, tx, ty, 0.3f, tw_ / THUMB_W);
+				if (tx > 274) tri(272, ty + th_ - 2, 268, ty + th_ - 8, 276, ty + th_ - 8, UI_MUTED, 0.3f);
+				float ix = tx + tw_ + 5;
+				if (layer[i].mask) {
+					box(ix, ty + 1, 11, 9, maskEdit && i == active ? UI_ACCENT : UI_MUTED, 0.3f);
+					C2D_DrawCircleSolid(ix + 5.5f, ty + 5.5f, 0.31f, 2.5f,
+					                    maskEdit && i == active ? UI_ACCENT : UI_MUTED);
+				}
+				if (layer[i].kind == LK_VECTOR) uiIcon(IC_NODES, ix, ty + th_ - 14, UI_MUTED, 0.3f);
 				if (layer[i].hidden) {
-					C2D_DrawRectSolid(274, ty, 0.32f, 48, 36, UI_SCRIM);
-					uiIcon(IC_EYE_OFF, 291, ty + 11, UI_TEXT, 0.4f);
+					C2D_DrawRectSolid(tx, ty, 0.32f, tw_, th_, UI_SCRIM);
+					uiIcon(IC_EYE_OFF, tx + tw_ / 2 - 7, ty + th_ / 2 - 7, UI_TEXT, 0.4f);
 				}
 				if (layer[i].locked) {
-					uiRound(304, ty + 18, 16, 16, 4, UI_SURF, 0.35f);
-					uiIcon(IC_LOCK, 305, ty + 19, UI_TEXT, 0.4f);
+					uiRound(tx + tw_ - 17, ty + th_ - 17, 16, 16, 4, UI_SURF, 0.35f);
+					uiIcon(IC_LOCK, tx + tw_ - 16, ty + th_ - 16, UI_TEXT, 0.4f);
 				}
 			}
+			// ha mais camadas acima ou abaixo da janela
+			if (first + shown < doc.n) tri(262, 4, 258, 10, 266, 10, UI_INK, 0.45f);
+			if (first > 0)             tri(262, 190, 258, 184, 266, 184, UI_INK, 0.45f);
 			float br = brushR;
 			if (selMode && selPath >= 0 && selPath < layer[active].paths) br = layer[active].path[selPath].width / 2.0f;
 			if (br > 16) br = 16;
@@ -1863,7 +1974,16 @@ int main(void)
 				float tw = uiTextW(textBuf, &t, num, 0.5f);
 				uiText(&t, 372 - tw / 2, 72, 0.3f, 0.5f, UI_TEXT);
 			}
-			if (ref.ok) refDraw(&ref, 272.0f, 132.0f, 120.0f, 62.0f);
+			if (ref.ok) {
+				if (many) refDraw(&ref, 318.0f, 96.0f, 78.0f, 98.0f);
+				else      refDraw(&ref, 272.0f, 132.0f, 120.0f, 62.0f);
+			}
+			if (maskEdit) {
+				uiRound(52, 170, 196, 18, 4, UI_SURF, 0.55f);
+				C2D_Text t;
+				float tw = uiTextW(textBuf, &t, "M\xC3\xA1scara: X esconde, B mostra", 0.44f);
+				uiText(&t, 150 - tw / 2, 172, 0.58f, 0.44f, UI_TEXT);
+			}
 
 			// desfazer: um traco por passo, na base da previa
 			int from = undoPos - 18;                  // cabem 36: em volta de agora

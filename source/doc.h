@@ -17,19 +17,38 @@
 #define PATHS_MAX  512
 #define LAYER_NAME 24
 
+// Modos de mesclagem, na ordem em que o arquivo os numera.
+enum { BL_NORMAL, BL_MULTIPLY, BL_SCREEN, BL_OVERLAY, BL_DARKEN, BL_LIGHTEN, BL_ADD, BL_DIFF,
+       BL_SOFT, BL_HARD, BL_BURN, BL_DODGE, BL_HUE, BL_SAT, BL_COLOR, BL_LUM, BL_N };
+
+// Os estados ligados de uma camada, num byte (o mesmo do arquivo).
+#define LF_LOCKED 1
+#define LF_HIDDEN 2
+#define LF_ALPHA  4
+#define LF_CLIP   8
+
 typedef struct {
 	u32  *px;              // w x h, sem folga entre as linhas
+	u8   *mask;            // w x h, 255 mostra e 0 esconde; NULL sem mascara
 	Path *path;            // PATHS_MAX entradas, so na vetorial
 	u16   paths;           // validos agora
 	u16   pathsHi;         // alocados (os acima de paths esperam refazer)
 	u8    kind;
 	u8    opacity;         // 255 = inteira
-	u8    blend;           // 0 = normal; os outros modos vem na fase 1
+	u8    blend;           // BL_*
 	bool  locked;          // nada nela muda (menos pelo desfazer)
 	bool  hidden;          // nao aparece, nao exporta e nao recebe traco
+	bool  alphaLock;       // a tinta so muda a cor do que ja existe
+	bool  clip;            // recortada pela primeira sem recorte abaixo
 	bool  thumbDirty;      // a miniatura ficou velha
 	char  name[LAYER_NAME + 1];
 } Layer;
+
+// O que se muda numa camada sem tocar no que ha nela.
+typedef struct {
+	u8   kind, opacity, blend, flags;
+	char name[LAYER_NAME + 1];
+} LayerAttr;
 
 static struct { int w, h, n, limit; } doc = { 0, 0, 0, LAYER_MAX };
 #define CANVAS_W doc.w
@@ -38,6 +57,8 @@ static struct { int w, h, n, limit; } doc = { 0, 0, 0, LAYER_MAX };
 static Layer layer[LAYER_MAX];
 static int   active;
 static u32  *canvas;       // sempre layer[active].px
+static bool  maskEdit;     // a tinta vai para a mascara da ativa
+static int   dirtyX0, dirtyY0, dirtyX1, dirtyY1;   // o que mudou na ativa desde o envio
 static bool  projDirty;
 static bool  tlPending;    // ha acao nova para o time-lapse
 
@@ -55,10 +76,26 @@ static void vistaInvalidate(void);
 static bool undoResize(int w, int h);
 static void undoClear(void);
 
+static void docDirty(int x0, int y0, int x1, int y1)
+{
+	if (dirtyX1 <= dirtyX0) {
+		dirtyX0 = x0; dirtyY0 = y0; dirtyX1 = x1; dirtyY1 = y1;
+		return;
+	}
+	if (x0 < dirtyX0) dirtyX0 = x0;
+	if (y0 < dirtyY0) dirtyY0 = y0;
+	if (x1 > dirtyX1) dirtyX1 = x1;
+	if (y1 > dirtyY1) dirtyY1 = y1;
+}
+
+static void docDirtyAll(void) { docDirty(0, 0, doc.w, doc.h); }
+static void docClean(void)    { dirtyX0 = dirtyY0 = dirtyX1 = dirtyY1 = 0; }
+
 static void setActive(int i)
 {
 	active = i;
 	canvas = layer[i].px;
+	maskEdit = false;
 	vistaInvalidate();
 }
 
@@ -73,11 +110,26 @@ static void pathSetFlags(Path *p, u8 f)
 	p->closed = f & 1; p->filled = f & 2; p->group = (f >> 2) & 31; p->locked = f & 0x80;
 }
 
+static u8 layerFlags(const Layer *L)
+{
+	return (L->locked ? LF_LOCKED : 0) | (L->hidden ? LF_HIDDEN : 0) |
+	       (L->alphaLock ? LF_ALPHA : 0) | (L->clip ? LF_CLIP : 0);
+}
+
+static void layerSetFlags(Layer *L, u8 f)
+{
+	L->locked    = f & LF_LOCKED;
+	L->hidden    = f & LF_HIDDEN;
+	L->alphaLock = f & LF_ALPHA;
+	L->clip      = f & LF_CLIP;
+}
+
 static void layerFree(Layer *L)
 {
 	for (int i = 0; i < L->pathsHi; i++) pathFree(&L->path[i]);
 	free(L->path);
 	free(L->px);
+	free(L->mask);
 	memset(L, 0, sizeof *L);
 }
 
@@ -109,10 +161,94 @@ static bool layerAlloc(Layer *L, int w, int h, u8 kind)
 	return false;
 }
 
-static void pathsClear(int li)
+static LayerAttr layerAttr(const Layer *L)
 {
-	for (int i = 0; i < layer[li].pathsHi; i++) pathFree(&layer[li].path[i]);
-	layer[li].paths = layer[li].pathsHi = 0;
+	LayerAttr a;
+	memset(&a, 0, sizeof a);          // quem compara usa memcmp
+	a.kind = L->kind; a.opacity = L->opacity; a.blend = L->blend; a.flags = layerFlags(L);
+	memcpy(a.name, L->name, sizeof a.name);     // o resto e sempre zero
+	return a;
+}
+
+// Trocar o tipo so vale para camada vazia; quem pede confere.
+static bool layerSetAttr(Layer *L, const LayerAttr *a)
+{
+	if (a->kind != L->kind) {
+		if (!layerSetKind(L, a->kind)) return false;
+		memset(L->px, 0, (size_t)doc.w * doc.h * 4);
+		L->thumbDirty = true;
+	}
+	L->opacity = a->opacity;
+	L->blend = a->blend;
+	layerSetFlags(L, a->flags);
+	memcpy(L->name, a->name, sizeof L->name);
+	return true;
+}
+
+// Copia caminhos de `src` para o fim de `dst` (vetorial, com espaco).
+static bool pathsAppend(Layer *dst, const Layer *src)
+{
+	for (int k = 0; k < src->paths; k++) {
+		Path p = src->path[k];
+		p.n = (Node *)malloc(sizeof(Node) * p.count);
+		if (!p.n) return false;
+		memcpy(p.n, src->path[k].n, sizeof(Node) * p.count);
+		dst->path[dst->paths++] = p;
+		dst->pathsHi = dst->paths;
+	}
+	return true;
+}
+
+// Copia inteira de uma camada, com memoria propria.
+static bool layerCopy(Layer *dst, const Layer *src)
+{
+	size_t n = (size_t)doc.w * doc.h;
+	if (!layerAlloc(dst, doc.w, doc.h, src->kind)) return false;
+	LayerAttr a = layerAttr(src);
+	layerSetAttr(dst, &a);
+	memcpy(dst->px, src->px, n * 4);
+	if (src->mask) {
+		dst->mask = (u8 *)malloc(n);
+		if (!dst->mask) { layerFree(dst); return false; }
+		memcpy(dst->mask, src->mask, n);
+	}
+	if (src->kind == LK_VECTOR && !pathsAppend(dst, src)) { layerFree(dst); return false; }
+	return true;
+}
+
+static void thumbsDirtyAll(void)
+{
+	for (int i = 0; i < doc.n; i++) layer[i].thumbDirty = true;
+}
+
+// Poe `L` na posicao `at` (o documento passa a ser o dono) e a seleciona.
+static void layerInsert(int at, const Layer *L)
+{
+	memmove(&layer[at + 1], &layer[at], (size_t)(doc.n - at) * sizeof(Layer));
+	layer[at] = *L;
+	doc.n++;
+	thumbsDirtyAll();
+	setActive(at);
+}
+
+// Tira a camada `at` para `out`. A selecao fica na mesma, ou na de baixo se
+// era ela.
+static void layerTake(int at, Layer *out)
+{
+	int a = active > at || (active == at && at > 0) ? active - 1 : active;
+	*out = layer[at];
+	memmove(&layer[at], &layer[at + 1], (size_t)(doc.n - at - 1) * sizeof(Layer));
+	memset(&layer[--doc.n], 0, sizeof(Layer));
+	thumbsDirtyAll();
+	setActive(a);
+}
+
+// Troca de lugar as camadas `a` e `a + 1`; a selecao acompanha a dela.
+static void layerSwap(int a)
+{
+	Layer t = layer[a]; layer[a] = layer[a + 1]; layer[a + 1] = t;
+	layer[a].thumbDirty = layer[a + 1].thumbDirty = true;
+	setActive(active == a ? a + 1 : active == a + 1 ? a : active);
 }
 
 // Buffers do tamanho do canvas. Ou troca todos, ou nenhum.
@@ -155,16 +291,4 @@ static bool docFresh(int w, int h, int n)
 	if (k == n && docInstall(nl, w, h, n, 0)) return true;
 	while (k--) layerFree(&nl[k]);
 	return false;
-}
-
-// Mais uma camada, em cima de todas. false quando o limite do aparelho ou a
-// memoria nao deixam.
-static bool docAddLayer(u8 kind)
-{
-	if (doc.n >= doc.limit || doc.n >= LAYER_MAX) return false;
-	if (!layerAlloc(&layer[doc.n], doc.w, doc.h, kind)) return false;
-	doc.n++;
-	vistaInvalidate();
-	projDirty = true;
-	return true;
 }

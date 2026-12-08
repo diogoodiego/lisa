@@ -1,9 +1,15 @@
 // O que a GPU mostra. Qualquer que seja o numero de camadas, sao tres
-// texturas: o que esta abaixo da ativa (junto na CPU), a ativa (enviada a cada
-// quadro) e o que esta acima. Com zoom, as camadas vetoriais continuam
-// desenhadas das curvas e os trechos raster entre elas ganham textura propria.
+// texturas: o que esta abaixo da ativa (junto na CPU), a parte viva (enviada a
+// cada quadro) e o que esta acima. A parte viva e a camada ativa; com mascara
+// ou recorte ela e composta na CPU, junto das que a ativa recorta. Havendo um
+// modo fora do normal, a GPU nao faz a conta: a parte viva passa a ser o
+// desenho inteiro sobre o papel, recomposto no retangulo que mudou.
 //
-// As miniaturas da tela de cima vem de um atlas de 80x60 por camada.
+// Com zoom, as camadas vetoriais continuam desenhadas das curvas e os trechos
+// raster entre elas ganham textura propria.
+//
+// As miniaturas da tela de cima vem de um atlas: uma celula por camada e
+// outra por mascara.
 //
 // Incluido por main.c depois de drawPathVector() e translucent().
 
@@ -13,13 +19,13 @@
 #define VT_ACTIVE  0
 #define VT_BELOW   1
 #define VT_ABOVE   2
-#define THUMB_W    80
-#define THUMB_H    60
+#define THUMB_W    64
+#define THUMB_H    48
 #define ATLAS_W    512
 #define ATLAS_H    256
 #define ATLAS_COLS (ATLAS_W / THUMB_W)
 
-enum { VI_TEX, VI_ACTIVE, VI_CURVES };
+enum { VI_TEX, VI_LIVE, VI_CURVES };
 typedef struct { u8 kind, at; } ViewItem;      // at: textura ou camada
 
 static C3D_Tex   vtTex[VT_MAX];
@@ -29,6 +35,9 @@ static Tex3DS_SubTexture sub;                  // o canvas dentro da textura
 static int  texW, texH, vtW, vtH;
 static u32 *stage;                             // area linear de onde o envio le
 static u32 *compBuf;                           // composicao na CPU
+static u32 *liveBuf;                           // a parte viva, quando composta
+static bool slow, composed;                    // modo nao normal; viva composta
+static int  liveTop;                           // uma depois da ultima camada viva
 
 static ViewItem view[3], zoomView[2 * LAYER_MAX + 1];
 static int  viewN, zoomN;
@@ -36,7 +45,7 @@ static bool viewDirty = true, zoomDirty = true;
 
 static u32      *thumbPx;
 static C3D_Tex   thumbTex;
-static Tex3DS_SubTexture thumbSub[LAYER_MAX];
+static Tex3DS_SubTexture thumbSub[2 * LAYER_MAX];   // camadas, depois mascaras
 
 static void vistaInvalidate(void) { viewDirty = true; }
 
@@ -53,7 +62,8 @@ static void vistaFini(void)
 		if (vtReady[i]) { C3D_TexDelete(&vtTex[i]); vtReady[i] = false; }
 	if (stage) linearFree(stage);
 	free(compBuf);
-	stage = NULL; compBuf = NULL;
+	free(liveBuf);
+	stage = NULL; compBuf = liveBuf = NULL;
 	vtW = vtH = 0;
 }
 
@@ -72,7 +82,8 @@ static bool vistaSetup(int w, int h)
 	texW = potOf(w); texH = potOf(h);
 	stage = (u32 *)linearAlloc((size_t)texW * texH * 4);
 	compBuf = (u32 *)malloc((size_t)w * h * 4);
-	if (!stage || !compBuf) { vistaFini(); return false; }
+	liveBuf = (u32 *)malloc((size_t)w * h * 4);
+	if (!stage || !compBuf || !liveBuf) { vistaFini(); return false; }
 	memset(stage, 0, (size_t)texW * texH * 4);
 	GSPGPU_FlushDataCache(stage, (size_t)texW * texH * 4);
 	sub.width  = w;
@@ -114,7 +125,7 @@ static bool vtRun(int t, int from, int to)
 	int seen = 0, last = from;
 	for (int i = from; i < to; i++)
 		if (layerSeen(i)) { seen++; last = i; }
-	if (seen == 1 && layer[last].opacity == 255) {
+	if (seen == 1 && layer[last].opacity == 255 && !layer[last].mask && clipBase(last) < 0) {
 		vistaUpload(&vtTex[t], layer[last].px);      // nada a juntar
 	} else {
 		composeRun(compBuf, from, to);
@@ -126,17 +137,30 @@ static bool vtRun(int t, int from, int to)
 static void viewBuild(void)
 {
 	viewN = 0;
-	if (runSeen(0, active) && vtRun(VT_BELOW, 0, active))
-		view[viewN++] = (ViewItem){ VI_TEX, VT_BELOW };
-	view[viewN++] = (ViewItem){ VI_ACTIVE, VT_ACTIVE };
-	if (runSeen(active + 1, doc.n) && vtRun(VT_ABOVE, active + 1, doc.n))
-		view[viewN++] = (ViewItem){ VI_TEX, VT_ABOVE };
+	slow = anyBlend();
+	if (slow) {
+		// o que esta embaixo da ativa fica pronto, ja sobre o papel
+		composeRect(compBuf, NULL, true, 0, active, 0, 0, CANVAS_W, CANVAS_H);
+		composed = true;
+		liveTop = doc.n;
+		view[viewN++] = (ViewItem){ VI_LIVE, VT_ACTIVE };
+	} else {
+		liveTop = clipTop(active);
+		composed = layer[active].mask || clipBase(active) >= 0 || liveTop > active + 1;
+		if (runSeen(0, active) && vtRun(VT_BELOW, 0, active))
+			view[viewN++] = (ViewItem){ VI_TEX, VT_BELOW };
+		view[viewN++] = (ViewItem){ VI_LIVE, VT_ACTIVE };
+		if (runSeen(liveTop, doc.n) && vtRun(VT_ABOVE, liveTop, doc.n))
+			view[viewN++] = (ViewItem){ VI_TEX, VT_ABOVE };
+	}
+	docDirtyAll();
 }
 
 // Camada que, ampliada, pode ser redesenhada das curvas.
 static bool curvesLayer(int i)
 {
-	return layer[i].kind == LK_VECTOR && !layer[i].hidden && layer[i].opacity == 255 && !translucent(i);
+	return layer[i].kind == LK_VECTOR && layerSeen(i) && layer[i].opacity == 255 &&
+	       !layer[i].mask && !layer[i].blend && clipBase(i) < 0 && !translucent(i);
 }
 
 // A vista ampliada. Fica vazia quando a comum ja serve (nenhuma camada de
@@ -144,12 +168,14 @@ static bool curvesLayer(int i)
 static void zoomBuild(void)
 {
 	zoomN = 0;
+	if (slow) return;
 	bool any = false;
 	for (int i = 0; i < doc.n; i++) any = any || (i != active && curvesLayer(i));
 	if (!any) return;
 
 	int next = VT_ABOVE + 1, start = 0;
 	for (int i = 0; i <= doc.n; i++) {
+		if (i > active && i < liveTop) { start = i + 1; continue; }   // ja na parte viva
 		bool curves = i < doc.n && i != active && curvesLayer(i);
 		if (i < doc.n && i != active && !curves) continue;
 		if (runSeen(start, i)) {
@@ -157,9 +183,24 @@ static void zoomBuild(void)
 			zoomView[zoomN++] = (ViewItem){ VI_TEX, next++ };
 		}
 		start = i + 1;
-		if (i == active)  zoomView[zoomN++] = (ViewItem){ VI_ACTIVE, VT_ACTIVE };
+		if (i == active)  zoomView[zoomN++] = (ViewItem){ VI_LIVE, VT_ACTIVE };
 		else if (curves)  zoomView[zoomN++] = (ViewItem){ VI_CURVES, i };
 	}
+}
+
+// A celula `at` do atlas, zerada, e o tamanho da miniatura dentro dela.
+static u32 *thumbCell(int at, int *tw, int *th)
+{
+	int cx = at % ATLAS_COLS * THUMB_W, cy = at / ATLAS_COLS * THUMB_H;
+	*tw = THUMB_W;
+	*th = CANVAS_H * THUMB_W / CANVAS_W;
+	if (*th > THUMB_H) { *th = THUMB_H; *tw = CANVAS_W * THUMB_H / CANVAS_H; }
+	u32 *cell = thumbPx + (size_t)cy * ATLAS_W + cx;
+	for (int y = 0; y < THUMB_H; y++) memset(cell + (size_t)y * ATLAS_W, 0, THUMB_W * 4);
+	thumbSub[at] = (Tex3DS_SubTexture){ THUMB_W, THUMB_H,
+		(float)cx / ATLAS_W, 1.0f - (float)cy / ATLAS_H,
+		(float)(cx + THUMB_W) / ATLAS_W, 1.0f - (float)(cy + THUMB_H) / ATLAS_H };
+	return cell;
 }
 
 static void thumbRefresh(void)
@@ -167,15 +208,13 @@ static void thumbRefresh(void)
 	bool any = false;
 	for (int i = 0; i < doc.n; i++) {
 		if (!layer[i].thumbDirty) continue;
-		int cx = i % ATLAS_COLS * THUMB_W, cy = i / ATLAS_COLS * THUMB_H;
-		int tw = THUMB_W, th = CANVAS_H * THUMB_W / CANVAS_W;
-		if (th > THUMB_H) { th = THUMB_H; tw = CANVAS_W * THUMB_H / CANVAS_H; }
-		u32 *cell = thumbPx + (size_t)cy * ATLAS_W + cx;
-		for (int y = 0; y < THUMB_H; y++) memset(cell + (size_t)y * ATLAS_W, 0, THUMB_W * 4);
+		int tw, th;
+		u32 *cell = thumbCell(i, &tw, &th);
 		thumbMake(cell, ATLAS_W, tw, th, layer[i].px, CANVAS_W, CANVAS_H);
-		thumbSub[i] = (Tex3DS_SubTexture){ THUMB_W, THUMB_H,
-			(float)cx / ATLAS_W, 1.0f - (float)cy / ATLAS_H,
-			(float)(cx + THUMB_W) / ATLAS_W, 1.0f - (float)(cy + THUMB_H) / ATLAS_H };
+		if (layer[i].mask) {
+			cell = thumbCell(LAYER_MAX + i, &tw, &th);
+			thumbMask(cell, ATLAS_W, tw, th, layer[i].mask, CANVAS_W, CANVAS_H);
+		}
 		layer[i].thumbDirty = false;
 		any = true;
 	}
@@ -191,16 +230,26 @@ static void vistaSync(bool zoomed, bool thumbs)
 	if (!vistaSetup(CANVAS_W, CANVAS_H)) return;
 	if (viewDirty) { viewBuild(); viewDirty = false; zoomDirty = true; }
 	if (zoomed && zoomDirty) { zoomBuild(); zoomDirty = false; }
-	if (layerSeen(active) && vtGet(VT_ACTIVE)) vistaUpload(&vtTex[VT_ACTIVE], layer[active].px);
+	if (vtGet(VT_ACTIVE)) {
+		if (!composed) {
+			if (layerSeen(active)) vistaUpload(&vtTex[VT_ACTIVE], layer[active].px);
+		} else if (dirtyX1 > dirtyX0) {
+			composeRect(liveBuf, slow ? compBuf : NULL, false, active, liveTop,
+			            dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+			vistaUpload(&vtTex[VT_ACTIVE], liveBuf);
+		}
+	}
+	docClean();
 	if (thumbs) thumbRefresh();
 }
 
 static void vistaImage(const ViewItem *it, float x, float y, float z, float s)
 {
 	if (!vtReady[it->at]) return;
-	if (it->kind == VI_ACTIVE && !layerSeen(active)) return;
+	bool plain = it->kind == VI_LIVE && !composed;     // a camada crua
+	if (plain && !layerSeen(active)) return;
 	C2D_ImageTint tint;
-	bool faded = it->kind == VI_ACTIVE && layer[active].opacity != 255;
+	bool faded = plain && layer[active].opacity != 255;
 	if (faded) C2D_AlphaImageTint(&tint, layer[active].opacity / 255.0f);
 	C2D_DrawImageAt(vtImg[it->at], x, y, z, faded ? &tint : NULL, s, s);
 }
@@ -221,7 +270,7 @@ static void vistaDrawCanvas(bool stroke)
 	for (int k = 0; k < n; k++) {
 		float z = 0.1f + k * 0.01f;
 		bool curves = it[k].kind == VI_CURVES ||
-		              (it[k].kind == VI_ACTIVE && zoomed && !stroke && curvesLayer(active));
+		              (it[k].kind == VI_LIVE && zoomed && !stroke && !composed && curvesLayer(active));
 		if (!curves) {
 			vistaImage(&it[k], -vx * vz, -vy * vz, z, vz);
 			continue;
@@ -232,10 +281,11 @@ static void vistaDrawCanvas(bool stroke)
 	}
 }
 
-// Miniatura da camada, THUMB_W x THUMB_H vezes s.
-static void thumbDraw(int li, float x, float y, float z, float s)
+// Miniatura da camada `at` (ou da mascara, LAYER_MAX + camada), THUMB_W x
+// THUMB_H vezes s.
+static void thumbDraw(int at, float x, float y, float z, float s)
 {
-	if (!thumbSub[li].width) return;
-	C2D_Image img = { &thumbTex, &thumbSub[li] };
+	if (!thumbSub[at].width) return;
+	C2D_Image img = { &thumbTex, &thumbSub[at] };
 	C2D_DrawImageAt(img, x, y, z, NULL, s, s);
 }

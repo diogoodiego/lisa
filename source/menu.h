@@ -53,6 +53,7 @@ static void setTool(int t)
 {
 	bool back = fromShape && selMode && tool;
 	closeWindows();
+	if (t == TAB_MOVE) maskEdit = false;      // o mover trata dos caminhos
 	if (t == TAB_SHAPES) {
 		if (curTool() == TAB_SHAPES) return;
 		leaveMove();
@@ -77,6 +78,12 @@ static void setTool(int t)
 static void history(int dir)
 {
 	grabbed = GRAB_NONE;
+	undoFlush();
+	// uma mudanca nas camadas: a selecao nao sobrevive a elas
+	if (undoLayerLevel(dir < 0 ? undoPos - 1 : undoPos)) {
+		selDrop();
+		moveFrom = -1;
+	}
 	if (dir < 0) undoDo();
 	else         undoRedo();
 	Layer *L = &layer[active];
@@ -113,11 +120,40 @@ static bool pickBack;              // o painel de cor veio do menu e volta a ele
 
 static const u8 quickSwatch[6] = { 0, 4, 8, 10, 11, 13 };
 
+// Botao do menu. Alto: icone em cima do nome; baixo: lado a lado.
+static void menuButton(C2D_TextBuf buf, float x, float y, float w, float h,
+                       int icon, const char *label, bool on, bool dim)
+{
+	u32 fg = on ? UI_BG : dim ? UI_TRACK : UI_TEXT;
+	uiRound(x, y, w, h, 6, on ? UI_TEXT : UI_SURF2, 0.96f);
+	C2D_Text t;
+	float tw = label ? uiTextW(buf, &t, label, 0.42f) : 0;
+	if (h >= 40) {
+		if (!label) { uiIcon(icon, x + w / 2 - 7, y + h / 2 - 7, fg, 0.97f); return; }
+		uiIcon(icon, x + w / 2 - 7, y + h / 2 - 16, fg, 0.97f);
+		uiText(&t, x + (w - tw) / 2, y + h / 2 + 3, 0.97f, 0.42f, fg);
+		return;
+	}
+	float iw = icon ? (label ? 19 : 14) : 0, cx = x + (w - iw - tw) / 2;
+	if (icon)  uiIcon(icon, cx, y + h / 2 - 7, fg, 0.97f);
+	if (label) uiText(&t, cx + iw, y + h / 2 - 7, 0.97f, 0.42f, fg);
+}
+
+static void menuLabel(C2D_TextBuf buf, const char *s, float x, float y, u32 c)
+{
+	C2D_Text t;
+	uiTextW(buf, &t, s, 0.45f);
+	uiText(&t, x, y, 0.97f, 0.45f, c);
+}
+
+#include "camadas.h"
+
 static void menuShow(void)
 {
 	closeWindows();
 	menuOpen = true;
 	menuSlide = 0;
+	clShow();
 }
 
 static void menuSliderSet(int x)
@@ -174,45 +210,6 @@ static void menuToolTab(int x, int row)
 	}
 }
 
-static void menuLayerTab(int x, int y)
-{
-	int first, shown = layerWindow(&first);
-	if (y < MN_BODY_Y + shown * MN_ROW) {
-		int li = first + shown - 1 - (y - MN_BODY_Y) / MN_ROW;   // a de cima primeiro
-		selDrop();
-		if (x >= 276) {
-			layer[li].locked = !layer[li].locked;
-			projDirty = true;
-		} else if (x >= 246) {
-			layer[li].hidden = !layer[li].hidden;
-			vistaInvalidate();
-			projDirty = tlPending = true;
-		} else {
-			setActive(li);
-			moveFrom = -1;                 // escolhida a mao: e nela que fica
-		}
-		return;
-	}
-	if (y < 180) return;
-	int b = (x - 14) / 59;
-	if (b < 0) b = 0;
-	if (b < 4) selDrop();          // a lista de elementos mantem a selecao
-	if (b == 0)      layerShift(1);
-	else if (b == 1) layerShift(-1);
-	else if (b == 2) {
-		if (layerShut(active))
-			lockWarn(layer[active].hidden ? "Camada oculta" : "Camada bloqueada");
-		else
-			layerWipe();
-	} else if (b == 3) {
-		if (!layerToggleKind())
-			lockWarn(layerShut(active) ? "Camada fechada" : "Camada com desenho");
-	} else {
-		menuOpen = false;
-		elemShow();
-	}
-}
-
 // true para voltar a tela inicial
 static bool menuFileTab(int x, int y)
 {
@@ -232,6 +229,10 @@ static bool menuFileTab(int x, int y)
 static bool menuInput(u32 kDown, u32 kHeld)
 {
 	touchPosition t;
+	if (menuTab == MT_LAYERS) {                    // a aba tem a tela inteira
+		layersInput(kDown, kHeld);
+		return false;
+	}
 	if (!((kDown | kHeld) & KEY_TOUCH)) { menuSlide = 0; return false; }
 	hidTouchRead(&t);
 	int x = t.px, y = t.py;
@@ -246,39 +247,13 @@ static bool menuInput(u32 kDown, u32 kHeld)
 	} else if (y < MN_BODY_Y) {
 		int i = (x - 14) / 98;
 		menuTab = i < 0 ? 0 : i >= MT_N ? MT_N - 1 : i;
+		if (menuTab == MT_LAYERS) clShow();
 	} else if (menuTab == MT_TOOL) {
 		menuToolTab(x, (y - MN_BODY_Y) / MN_ROW);
-	} else if (menuTab == MT_LAYERS) {
-		menuLayerTab(x, y);
 	} else {
 		return menuFileTab(x, y);
 	}
 	return false;
-}
-
-// Botao do menu. Alto: icone em cima do nome; baixo: lado a lado.
-static void menuButton(C2D_TextBuf buf, float x, float y, float w, float h,
-                       int icon, const char *label, bool on, bool dim)
-{
-	u32 fg = on ? UI_BG : dim ? UI_TRACK : UI_TEXT;
-	uiRound(x, y, w, h, 6, on ? UI_TEXT : UI_SURF2, 0.96f);
-	C2D_Text t;
-	float tw = label ? uiTextW(buf, &t, label, 0.42f) : 0;
-	if (h >= 40) {
-		uiIcon(icon, x + w / 2 - 7, y + h / 2 - 16, fg, 0.97f);
-		uiText(&t, x + (w - tw) / 2, y + h / 2 + 3, 0.97f, 0.42f, fg);
-		return;
-	}
-	float iw = icon ? (label ? 19 : 14) : 0, cx = x + (w - iw - tw) / 2;
-	if (icon)  uiIcon(icon, cx, y + h / 2 - 7, fg, 0.97f);
-	if (label) uiText(&t, cx + iw, y + h / 2 - 7, 0.97f, 0.42f, fg);
-}
-
-static void menuLabel(C2D_TextBuf buf, const char *s, float x, float y, u32 c)
-{
-	C2D_Text t;
-	uiTextW(buf, &t, s, 0.45f);
-	uiText(&t, x, y, 0.97f, 0.45f, c);
 }
 
 static void menuDrawTool(C2D_TextBuf buf)
@@ -320,36 +295,10 @@ static void menuDrawTool(C2D_TextBuf buf)
 	menuButton(buf, 220, y, 84, 24, IC_NONE, shapeFilled ? "Preenchida" : "Contorno", false, false);
 }
 
-static void menuDrawLayers(C2D_TextBuf buf)
-{
-	int first, shown = layerWindow(&first);
-	for (int r = 0; r < shown; r++) {
-		int   li = first + shown - 1 - r;
-		float y = MN_BODY_Y + r * MN_ROW;
-		bool  on = li == active;
-		const char *kind = layer[li].kind == LK_VECTOR ? "vetor" : "raster";
-		char  s[48];
-		if (layer[li].name[0]) snprintf(s, sizeof s, "%s  -  %s", layer[li].name, kind);
-		else                   snprintf(s, sizeof s, "Camada %d  -  %s", li + 1, kind);
-		uiRound(14, y, 228, MN_ROW - 3, 6, on ? UI_TEXT : UI_SURF2, 0.96f);
-		menuLabel(buf, s, 26, y + 6, on ? UI_BG : layer[li].hidden ? UI_MUTED : UI_TEXT);
-		menuButton(buf, 246, y, 28, MN_ROW - 3, layer[li].hidden ? IC_EYE_OFF : IC_EYE, NULL,
-		           layer[li].hidden, false);
-		menuButton(buf, 276, y, 30, MN_ROW - 3, layer[li].locked ? IC_LOCK : IC_UNLOCK, NULL,
-		           layer[li].locked, false);
-	}
-	bool shut = layerShut(active);
-	menuButton(buf, 14, 180, 57, 52, IC_UP, "Subir", false, active == doc.n - 1);
-	menuButton(buf, 73, 180, 57, 52, IC_DOWN, "Descer", false, active == 0);
-	menuButton(buf, 132, 180, 57, 52, IC_TRASH, "Limpar", false, shut);
-	menuButton(buf, 191, 180, 57, 52, layer[active].kind == LK_VECTOR ? IC_NODES : IC_PENCIL,
-	           layer[active].kind == LK_VECTOR ? "Vetor" : "Raster", false, shut);
-	menuButton(buf, 250, 180, 56, 52, IC_LIST, "Elementos", false, false);
-}
-
 static void menuDraw(C2D_TextBuf buf)
 {
 	static const char *tab[MT_N] = { "Ferramenta", "Camadas", "Arquivo" };
+	if (menuTab == MT_LAYERS) { layersDraw(buf); return; }
 	C2D_DrawRectSolid(0, 0, 0.945f, SCR_W, SCR_H, UI_SCRIM);
 	uiRound(MN_X, MN_Y, MN_W, MN_H, 12, UI_SURF, 0.955f);
 	menuButton(buf, 14, MN_UNDO_Y, 144, 28, IC_UNDO, "Desfazer", false, undoPos == 0);
@@ -359,8 +308,6 @@ static void menuDraw(C2D_TextBuf buf)
 
 	if (menuTab == MT_TOOL) {
 		menuDrawTool(buf);
-	} else if (menuTab == MT_LAYERS) {
-		menuDrawLayers(buf);
 	} else {
 		menuButton(buf, 14, 90, 144, 68, IC_CHECK, "Salvar projeto", false, false);
 		menuButton(buf, 162, 90, 144, 68, IC_COPY, "Exportar PNG", false, false);

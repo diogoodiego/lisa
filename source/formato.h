@@ -5,9 +5,11 @@
 // quebrar o que ja foi gravado.
 //
 //   "DOC " u16 largura, u16 altura, u8 camadas, u8 ativa      (o primeiro)
-//   "LAYR" u8 tipo, u8 flags (1 bloqueada, 2 oculta), u8 opacidade, u8 modo,
+//   "LAYR" u8 tipo, u8 flags (1 bloqueada, 2 oculta, 4 alfa bloqueado,
+//          8 recorte), u8 opacidade, u8 modo,
 //          u8 tamanho do nome, nome                          (um por camada)
 //   "PIXL" pixels da camada raster do ultimo LAYR
+//   "MASK" a mascara dele, um byte por pixel (so se houver)
 //   "PATH" u16 caminhos; cada um: u16 nos, u8 largura, u32 cor, u8 flags,
 //          u8 espessura variavel, os nos e, se variavel, u16 por no
 //
@@ -88,6 +90,7 @@ static u8 *docSerialize(int act, size_t *lenOut)
 	for (int i = 0; i < doc.n; i++) {
 		len += 8 + 5 + strlen(layer[i].name);
 		len += 8 + (layer[i].kind == LK_VECTOR ? pathsBytes(&layer[i]) : pix);
+		if (layer[i].mask) len += 8 + pix / 4;
 	}
 
 	u8 *raw = (u8 *)malloc(len);
@@ -104,13 +107,18 @@ static u8 *docSerialize(int act, size_t *lenOut)
 		size_t nl = strlen(L->name);
 		putTag(&p, "LAYR", 5 + nl);
 		*p++ = L->kind;
-		*p++ = (L->locked ? 1 : 0) | (L->hidden ? 2 : 0);
+		*p++ = layerFlags(L);
 		*p++ = L->opacity;
 		*p++ = L->blend;
 		*p++ = nl;
 		memcpy(p, L->name, nl);
 		p += nl;
 
+		if (L->mask) {
+			putTag(&p, "MASK", pix / 4);
+			memcpy(p, L->mask, pix / 4);
+			p += pix / 4;
+		}
 		if (L->kind != LK_VECTOR) {
 			putTag(&p, "PIXL", pix);
 			memcpy(p, L->px, pix);
@@ -178,10 +186,9 @@ static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int
 			if (!filled || n >= h->n || len < 5 || d[4] > LAYER_NAME || len < 5u + d[4]) return false;
 			if (d[0] != LK_RASTER && d[0] != LK_VECTOR) return false;
 			if (!layerAlloc(&nl[n], h->w, h->h, d[0])) return false;
-			nl[n].locked  = d[1] & 1;
-			nl[n].hidden  = d[1] & 2;
+			layerSetFlags(&nl[n], d[1]);
 			nl[n].opacity = d[2];
-			nl[n].blend   = d[3];
+			nl[n].blend   = d[3] < BL_N ? d[3] : BL_NORMAL;
 			memcpy(nl[n].name, d + 5, d[4]);
 			filled = false;
 			n++;
@@ -189,6 +196,11 @@ static bool parseV2(const u8 *p, const u8 *end, const ProjHdr *h, Layer *nl, int
 			if (filled || nl[n - 1].kind != LK_RASTER || len != pix) return false;
 			memcpy(nl[n - 1].px, d, pix);
 			filled = true;
+		} else if (!memcmp(tag, "MASK", 4)) {
+			if (!n || nl[n - 1].mask || len != pix / 4) return false;
+			nl[n - 1].mask = (u8 *)malloc(len);
+			if (!nl[n - 1].mask) return false;
+			memcpy(nl[n - 1].mask, d, len);
 		} else if (!memcmp(tag, "PATH", 4)) {
 			if (filled || nl[n - 1].kind != LK_VECTOR || !getPathBlock(d, d + len, &nl[n - 1])) return false;
 			filled = true;

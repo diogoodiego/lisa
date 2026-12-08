@@ -353,6 +353,23 @@ Nenhuma funcionalidade pode **depender** de ZL, ZR ou C-stick, porque o Old
 
 Depende de 0.1 a 0.5.
 
+**Feita em 8/12/2026.** Testada no PC (`make test`) e no emulador; falta o
+console. O texto abaixo é o plano. O que ficou diferente dele:
+
+- **1.1** — a aba Camadas virou um painel na tela de baixo inteira, com uma
+  folha de opções. O limite é o da memória: 8 camadas no Old 3DS e 16 no New.
+  Reordenar, ocultar e bloquear passaram a entrar no desfazer. Mesclar mantém
+  as curvas só quando as duas são vetoriais sem opacidade, modo ou máscara; nos
+  outros casos vira raster, e é aproximado se a de baixo tem modo não normal.
+  Camada sem nome continua rotulada pela posição ("Camada 2").
+- **1.2** — a barra de opacidade é uma só, da camada escolhida, e não uma por
+  linha.
+- **1.3** — os modos não normais compõem o desenho inteiro na CPU. A fluidez
+  disso não foi medida no console.
+- **1.4** — só em camada raster. Balde e ajustes ainda não existem.
+- **1.6** — o pincel esconde e a borracha mostra, em vez de pintar com preto e
+  branco. Aplicar a máscara numa vetorial a transforma em raster.
+
 ### 1.1 Camadas sem limite fixo
 
 - Aba Camadas do menu: lista com rolagem (o padrão da lista de elementos,

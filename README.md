@@ -11,15 +11,18 @@ as funcionalidades para chegar perto do Procreate e do Fresco estão no
 
 ## O que já funciona
 
-- Canvas 320×240 1:1 na tela de baixo, três camadas
+- Canvas 320×240 1:1 na tela de baixo. Desenho novo vem com três camadas; cabem
+  até 8 no Old 3DS e 16 no New
 - Pincel redondo com máscara pré-calculada e interpolação de traço
 - Borracha por alpha, paleta HSV com opacidade, 16 swatches e conta-gotas
-- Desfazer/refazer de pixels, caminhos, nós e da lista inteira. O histórico
-  guarda até 256 passos, limitado por memória (8 MB no Old 3DS, 24 MB no New),
-  com spinner quando reassar os caminhos demora
+- Desfazer/refazer de pixels, caminhos, nós, máscaras e das operações de camada.
+  O histórico guarda até 256 passos, limitado por memória (8 MB no Old 3DS,
+  24 MB no New), com spinner quando reassar os caminhos demora
 - Suavização de traço em quatro níveis e anel mostrando a espessura sob a caneta
 - Lista de elementos com agrupamento, ordem e exclusão
-- Camadas que podem ser ocultadas, reordenadas e limpas
+- Camadas: criar, duplicar, apagar, mesclar, renomear, reordenar, ocultar e
+  limpar, com opacidade e 16 modos de mesclagem
+- Bloquear alfa, máscara de recorte e máscara de camada
 - Bloqueio de camadas e de elementos, gravado com o desenho
 - Camada vetorial: o traço vira caminho Bézier, com seleção, giro, edição de nós
   e espessura diferente em cada nó
@@ -74,8 +77,9 @@ No Windows, use o shell MSYS2 que o devkitPro instala — o Git Bash não tem o
 
 ## Testar
 
-Os módulos sem tela (documento, formato de arquivo, desfazer, composição e
-limites de memória) têm testes que rodam no PC, com AddressSanitizer:
+Os módulos sem tela (documento, formato de arquivo, desfazer, operações de
+camada, composição e limites de memória) têm testes que rodam no PC, com
+AddressSanitizer:
 
 ```powershell
 docker run --rm -v "${PWD}:/3dsilu" -w /3dsilu devkitpro/devkitarm make test
@@ -172,12 +176,8 @@ não fecham o menu; é o único lugar onde eles estão.
 | Aba | O que tem |
 |---|---|
 | Ferramenta | tamanho (toque no número para digitar), opacidade, cor (o quadro abre o painel completo), conta-gotas, seis cores prontas, suavização, tipo de forma e contorno/preenchida |
-| Camadas | escolher a camada, ocultar, bloquear, subir, descer, limpar, trocar raster/vetor (só vazia) e abrir a lista de elementos |
+| Camadas | a lista de camadas, na tela de baixo inteira (ver [Camadas](#camadas)) |
 | Arquivo | salvar projeto, exportar PNG, exportar SVG, voltar ao início |
-
-Camada oculta não aparece, não sai no PNG, no SVG nem no time-lapse, e não
-recebe traço. **Limpar** é um passo do desfazer. Reordenar, ocultar e bloquear
-camada não entram no histórico.
 
 **Suavização:** não, leve (padrão), média ou forte. Quanto mais forte, mais o
 traço atrasa atrás da caneta; ao soltar, a ponta vai até onde ela parou.
@@ -187,6 +187,57 @@ traço atrasa atrás da caneta; ao soltar, a ponta vai até onde ela parou.
 Enquanto a caneta aperta o canvas, um anel mostra a espessura do traço no
 tamanho em que ele sai (acompanha o zoom). Na camada vetorial, a Borracha apaga
 o caminho tocado.
+
+### Camadas
+
+A aba ocupa a tela de baixo; a seta no alto fecha. A de cima de todas é a
+primeira da lista, e a barra de rolagem aparece a partir da quinta.
+
+| Toque | Ação |
+|---|---|
+| Miniatura ou nome | escolhe a camada |
+| Nome da camada já escolhida | abre as opções |
+| Miniatura da máscara | passa a pintar na máscara |
+| Olho, cadeado | oculta, bloqueia |
+| **Subir**, **Descer** | muda a ordem |
+| Barra | opacidade da camada escolhida |
+| **Raster**, **Vetor** | camada nova acima da escolhida |
+| **Duplicar**, **Apagar** | a escolhida |
+| **Mesclar** | junta a escolhida com a de baixo |
+| **Opções** | modo de mesclagem, bloquear alfa, recorte, máscara, renomear, limpar, trocar raster/vetor (só vazia) e lista de elementos |
+
+Criar, apagar, mesclar, reordenar e mudar qualquer ajuste de uma camada são
+passos do desfazer. A tela de cima mostra até seis camadas, com a escolhida
+sempre à vista.
+
+Camada oculta não aparece, não sai no PNG, no SVG nem no time-lapse, e não
+recebe traço.
+
+**Mesclar:** duas vetoriais sem opacidade, modo ou máscara continuam vetoriais,
+com as curvas juntas. Nos outros casos o resultado é raster, e o app avisa
+quando curvas viraram pixels. Se a camada de baixo tem um modo diferente de
+normal, a aparência pode mudar um pouco.
+
+**Modos de mesclagem:** normal, multiplicar, tela, sobrepor, escurecer,
+clarear, adição, diferença, luz suave, luz forte, superexposição e subexposição
+de cor, matiz, saturação, cor e luminosidade. Com algum modo diferente de
+normal, o desenho inteiro é composto na CPU.
+
+**Bloquear alfa:** o pincel só troca a cor do que já está pintado. Só em camada
+raster.
+
+**Recorte:** a camada só aparece onde a primeira camada sem recorte abaixo dela
+tem tinta. Na lista ela fica recuada, com uma seta.
+
+**Máscara:** esconde partes da camada sem apagá-las. Criada nas opções, já fica
+como alvo da pintura: o **Pincel** esconde, a **Borracha** mostra, a cor é
+ignorada e a opacidade do pincel dá os meios-tons. As **Formas** também pintam
+nela. Para voltar a pintar a camada, toque a miniatura dela. Nas opções,
+**Aplicar** assa a máscara na camada (uma vetorial vira raster), **Inverter**
+troca o que aparece e **Tirar** apaga só a máscara.
+
+No SVG, a camada vetorial leva a opacidade, o modo (`mix-blend-mode`) e a
+máscara e o recorte como `<mask>` com imagem embutida.
 
 ### Formas
 
@@ -230,8 +281,8 @@ traço de espessura variável sai como forma preenchida.
 
 ### Elementos e grupos
 
-Menu, aba **Camadas**, **Elementos**: a lista da camada vetorial, o de cima
-primeiro. A tela de cima contorna o que está em foco (laranja) e o que está
+Menu, aba **Camadas**, **Opções**, **Elementos**: a lista da camada vetorial,
+o de cima primeiro. A tela de cima contorna o que está em foco (laranja) e o que está
 marcado (verde).
 
 A caixinha marca; tocar na linha põe em foco, e tocar de novo escolhe e fecha.
@@ -248,8 +299,8 @@ junta tudo num só.
 ### Bloqueio
 
 **Camada:** o cadeado na aba **Camadas** do menu ou no alto da lista de
-elementos. Nela não se desenha, apaga, move nem muda o tipo; o Mover só anda
-pela vista. A miniatura na tela de cima ganha um cadeado.
+elementos. Nela não se desenha, apaga, move, mescla, mexe na máscara nem muda o
+tipo; o Mover só anda pela vista. A miniatura na tela de cima ganha um cadeado.
 
 **Elemento:** **Travar** na barra da seleção, ou o cadeado e o botão da lista. O
 toque no canvas passa por ele: não é selecionado, arrastado nem apagado, e a
@@ -267,8 +318,8 @@ duplica, renomeia, apaga, passa o time-lapse (`A` pausa, `B` sai) e rola a
 lista. `B` cancela as janelas e `Start` fecha o app.
 
 Desenho novo: toque em **Raster** (pixels) ou **Vetor** (curvas editáveis). A
-escolha vale para as três camadas, e o menu ainda troca o tipo de uma camada
-vazia.
+escolha vale para as três camadas iniciais; a aba **Camadas** cria de qualquer
+tipo e troca o de uma camada vazia.
 
 ## Arquivos
 
@@ -282,8 +333,8 @@ vazia.
 
 No cartão SD, em `sdmc:/3dsilu/`:
 
-- `<nome>.ilu` — um desenho: as camadas, com os caminhos vetoriais. O formato
-  atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
+- `<nome>.ilu` — um desenho: as camadas, com caminhos vetoriais e
+  máscaras. O formato atual é o 2; desenhos do formato 1 abrem normalmente e passam para o 2 ao
   salvar, e aí versões antigas do app não os abrem mais
 - `<nome>.tl` — o time-lapse dele, um quadro por ação
 - `desenhoNNN.png` e `desenhoNNN.svg` — exportações

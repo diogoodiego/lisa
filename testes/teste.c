@@ -1,5 +1,5 @@
 // Testes no PC do que nao depende do console: documento, formato (v1 e v2),
-// desfazer, composicao e limites de memoria. Rodam com ASan e UBSan:
+// desfazer, operacoes de camada, composicao e limites. Rodam com ASan e UBSan:
 //
 //   make test
 //
@@ -12,6 +12,7 @@
 #include "desfazer.h"
 #include "formato.h"
 #include "limites.h"
+#include "ops.h"
 
 static int bakes;
 
@@ -57,8 +58,9 @@ static u32 docHash(void)
 	h = hashBytes(h, &doc.n, sizeof doc.n);
 	for (int i = 0; i < doc.n; i++) {
 		const Layer *L = &layer[i];
-		u8 a[5] = { L->kind, L->opacity, L->blend, L->locked, L->hidden };
+		u8 a[5] = { L->kind, L->opacity, L->blend, layerFlags(L), L->mask != NULL };
 		h = hashBytes(h, a, sizeof a);
+		if (L->mask) h = hashBytes(h, L->mask, (size_t)doc.w * doc.h);
 		h = hashBytes(h, L->name, strlen(L->name) + 1);
 		if (L->kind == LK_RASTER) {
 			h = hashBytes(h, L->px, (size_t)doc.w * doc.h * 4);
@@ -133,6 +135,12 @@ static void sample(int w, int h)
 	layer[0].blend = 3;
 	strcpy(layer[0].name, "fundo");
 	strcpy(layer[1].name, "123456789012345678901234");
+	layer[0].alphaLock = true;
+	layer[4].clip = true;
+	for (int i = 1; i <= 2; i++) {
+		layer[i].mask = malloc((size_t)w * h);
+		for (int k = 0; k < w * h; k++) layer[i].mask[k] = rnd();
+	}
 	for (int i = 0; i < doc.n; i++)
 		if (layer[i].kind == LK_VECTOR) bakeLayer(i);
 }
@@ -144,11 +152,12 @@ static void testDoc(void)
 	CHECK(layer[0].path == NULL && layer[2].path != NULL);   // so a vetorial paga a lista
 	CHECK(canvas == layer[active].px);
 	doc.limit = 5;
-	CHECK(docAddLayer(LK_RASTER) && docAddLayer(LK_VECTOR) && doc.n == 5);
-	CHECK(!docAddLayer(LK_RASTER) && doc.n == 5);            // limite: recusa, nao quebra
+	CHECK(!opNew(LK_RASTER) && !opNew(LK_VECTOR) && doc.n == 5);
+	CHECK(opNew(LK_RASTER) && opDuplicate() && doc.n == 5);  // limite: recusa, nao quebra
 	doc.limit = LAYER_MAX;
-	while (docAddLayer(LK_RASTER)) {}
+	while (!opNew(LK_RASTER)) {}
 	CHECK(doc.n == LAYER_MAX);
+	undoClear();
 	CHECK(docFresh(48, 32, 1) && doc.w == 48 && doc.n == 1 && layer[0].kind == LK_RASTER);
 }
 
@@ -405,19 +414,238 @@ static void testUndoVector(void)
 	undoClear();
 }
 
-static void testUndoSwap(void)
+static void paint(void)
 {
-	CHECK(docFresh(64, 48, 3));
-	setActive(0);
 	undoPush(); scribble(); undoFlush();
-	Layer t = layer[0]; layer[0] = layer[1]; layer[1] = t;
-	undoSwapLayers(0, 1);
-	setActive(1);
-	undoDo();
-	int painted = 0;
-	for (int i = 0; i < 64 * 48; i++) painted += layer[1].px[i] != 0;
-	CHECK(painted == 0);
+}
+
+// A pior diferenca de canal entre o desenho achatado e `before`.
+static int flatDiff(const u8 *before)
+{
+	size_t n = (size_t)doc.w * doc.h * 4;
+	u8 *now = malloc(n);
+	flatten(now);
+	int worst = 0;
+	for (size_t i = 0; i < n; i++)
+		if (abs(now[i] - before[i]) > worst) worst = abs(now[i] - before[i]);
+	free(now);
+	return worst;
+}
+
+static u32 seen[40];
+static int steps;
+
+// Um passo do desfazer deu certo: guarda o estado.
+static void step(void)
+{
+	seen[++steps] = docHash();
+}
+
+static void testOps(void)
+{
+	CHECK(docFresh(32, 24, 3));
+	doc.limit = 8;
+	noise(0); noise(1);
+	addPath(2, 4, true);
+	addPath(2, 3, false);
+	bakeLayer(2);
 	undoClear();
+	steps = 0;
+	seen[0] = docHash();
+
+	setActive(1);
+	CHECK(!opNew(LK_RASTER) && doc.n == 4 && active == 2); step();
+	paint(); step();
+	CHECK(!opDuplicate() && doc.n == 5 && active == 3); step();
+	CHECK(!opToggle(active, LF_CLIP) && layer[active].clip); step();
+	LayerAttr a = layerAttr(&layer[active]);
+	a.opacity = 100; a.blend = BL_MULTIPLY; nameCopy(a.name, "sombra");
+	CHECK(!opAttr(active, &a)); step();
+	CHECK(!opAttr(active, &a) && undoCount == steps);          // nada mudou: nao vira passo
+	CHECK(!opMove(-1) && active == 2); step();
+	CHECK(!opMaskNew() && layer[active].mask && maskEdit); step();
+	undoPush(); memset(layer[active].mask, 7, 40); undoFlush(); step();
+	CHECK(!opMaskInvert() && layer[active].mask[0] == 248); step();
+	CHECK(!opMaskDelete() && !layer[active].mask && !maskEdit); step();
+	CHECK(!opMaskNew()); step();
+	maskEdit = false;
+	CHECK(!opMaskApply() && !layer[active].mask); step();
+	bool baked = true;
+	CHECK(!opMergeDown(&baked) && doc.n == 4 && !baked); step();
+	CHECK(!opDelete() && doc.n == 3); step();
+	CHECK(!opNew(LK_RASTER)); step();
+	CHECK(!opToggleKind() && layer[active].kind == LK_VECTOR && layer[active].path); step();
+	CHECK(undoCount >= steps);
+
+	for (int i = steps; i > 0; i--) {
+		undoDo();
+		if (docHash() != seen[i - 1]) printf("  desfazer do passo %d\n", i);
+		CHECK(docHash() == seen[i - 1]);
+	}
+	CHECK(undoPos == 0);
+	for (int i = 1; i <= steps; i++) {
+		undoRedo();
+		if (docHash() != seen[i]) printf("  refazer do passo %d\n", i);
+		CHECK(docHash() == seen[i]);
+	}
+	CHECK(undoPos == undoCount);
+	undoClear();
+	doc.limit = LAYER_MAX;
+}
+
+static void testMerge(void)
+{
+	size_t n = 40 * 30;
+	u8 *before = malloc(n * 4);
+	bool baked;
+
+	// raster sobre raster, com opacidade, mascara e recorte
+	for (int clip = 0; clip < 2; clip++) {
+		CHECK(docFresh(40, 30, 3));
+		noise(0); noise(1);
+		layer[1].opacity = 180;
+		layer[1].clip = clip;
+		layer[0].mask = malloc(n);
+		for (size_t i = 0; i < n; i++) layer[0].mask[i] = rnd();
+		flatten(before);
+		setActive(1);
+		CHECK(!opMergeDown(&baked) && doc.n == 2 && active == 0 && !baked);
+		CHECK(!layer[0].mask && layer[0].opacity == 255 && !layer[0].clip);
+		CHECK(flatDiff(before) <= 3);
+		undoClear();
+	}
+
+	// duas vetoriais sem ajustes: juntam as curvas, sem misturar os grupos
+	CHECK(docFresh(40, 30, 2) && layerSetKind(&layer[0], LK_VECTOR));
+	addPath(0, 3, false); addPath(0, 3, false);
+	layer[0].path[0].group = layer[0].path[1].group = 1;
+	addPath(1, 4, false); addPath(1, 5, true);
+	layer[1].path[0].group = layer[1].path[1].group = 1;
+	setActive(1);
+	CHECK(!opMergeDown(&baked) && !baked && doc.n == 1 && layer[0].kind == LK_VECTOR);
+	CHECK(layer[0].paths == 4 && layer[0].path[2].count == 4 && layer[0].path[3].count == 5);
+	CHECK(layer[0].path[0].group == 1 && layer[0].path[2].group == 2 && layer[0].path[3].group == 2);
+	undoDo();
+	CHECK(doc.n == 2 && active == 1 && layer[1].paths == 2 && layer[1].path[0].group == 1);
+	undoClear();
+
+	// com opacidade, a vetorial vira pixels
+	layer[1].opacity = 128;
+	CHECK(!opMergeDown(&baked) && baked && layer[0].kind == LK_RASTER);
+
+	CHECK(opMergeDown(&baked) != NULL);                       // nada abaixo
+	CHECK(opDelete() != NULL);                                // a unica
+	CHECK(!opNew(LK_RASTER));
+	layer[0].locked = true;
+	CHECK(opMergeDown(&baked) != NULL && doc.n == 2);
+	setActive(0);
+	CHECK(opDelete() != NULL && opMaskNew() != NULL);
+	undoClear();
+	free(before);
+}
+
+// Com o limite apertado, um passo de varias entradas fica inteiro.
+static void testUndoGroups(void)
+{
+	size_t keep = undoLimit;
+	CHECK(docFresh(64, 48, 2) && layerSetKind(&layer[1], LK_RASTER));
+	noise(0); noise(1);
+	undoClear();
+	setActive(0); paint(); paint();
+	setActive(1);
+	u32 before = docHash();
+	undoLimit = 100;
+	bool baked;
+	CHECK(!opMergeDown(&baked) && undoCount == 3 && undoBytes > undoLimit);
+	u32 after = docHash();
+	undoDo();
+	CHECK(docHash() == before && undoPos == 0);
+	undoRedo();
+	CHECK(docHash() == after && undoPos == undoCount);
+	paint();                                                  // o passo grande sai inteiro
+	CHECK(undoCount == 1 && !undoStack[0].join);
+	undoLimit = keep;
+	undoClear();
+	CHECK(undoBytes == 0);
+}
+
+static void testBlend(void)
+{
+	// (200,100,50) embaixo; (100,150,250) ou (120,100,80) em cima. Contas a mao.
+	static const struct { u8 mode; u32 top, out; } t[] = {
+		{ BL_NORMAL,   0x6496FA, 0x6496FA }, { BL_MULTIPLY, 0x6496FA, 0x4E3A31 },
+		{ BL_SCREEN,   0x6496FA, 0xDEC0FB }, { BL_OVERLAY,  0x6496FA, 0xBD7562 },
+		{ BL_DARKEN,   0x6496FA, 0x646432 }, { BL_LIGHTEN,  0x6496FA, 0xC896FA },
+		{ BL_ADD,      0x6496FA, 0xFFFAFF }, { BL_DIFF,     0x6496FA, 0x6432C8 },
+		{ BL_SOFT,     0x6496FA, 0xBF6E6E }, { BL_HARD,     0x6496FA, 0x9C80F7 },
+		{ BL_BURN,     0x6496FA, 0x73002E }, { BL_DODGE,    0x6496FA, 0xFFF2FF },
+		{ BL_COLOR,    0x6496FA, 0x4E80E4 }, { BL_LUM,      0x6496FA, 0xDE7A48 },
+		{ BL_HUE,      0x786450, 0xB96E23 }, { BL_SAT,      0x786450, 0x917669 },
+	};
+	CHECK(docFresh(1, 1, 2) && layerSetKind(&layer[1], LK_RASTER));
+	layer[0].px[0] = 0xC86432FF;
+	for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+		layer[1].blend = t[i].mode;
+		layer[1].px[0] = (t[i].top << 8) | 0xFF;
+		u32 got = pickColor(0, 0);
+		if (got != t[i].out) printf("  modo %d: %06X\n", t[i].mode, (unsigned)got);
+		CHECK(got == t[i].out);
+	}
+	CHECK(sizeof t / sizeof t[0] == BL_N);
+	// o brilho de fora da faixa volta para ela
+	CHECK(blendRGB(BL_COLOR, 0xFFFFFF00u, 0xFF000000u) == 0xFFFFFF00u);
+	// sobre transparente nao ha o que mesclar
+	CHECK(blendOver(0, 0x6496FA00u, 255, BL_MULTIPLY) == 0x6496FAFFu);
+	layer[1].blend = BL_MULTIPLY;
+	CHECK(anyBlend());
+	layer[1].hidden = true;
+	CHECK(!anyBlend());
+}
+
+static void testClipMask(void)
+{
+	CHECK(docFresh(2, 1, 4) && layerSetKind(&layer[3], LK_RASTER));
+	layer[0].px[0] = 0xFF0000FF;                       // base: so o primeiro pixel
+	layer[1].px[0] = layer[1].px[1] = 0x0000FFFF;
+	layer[1].clip = layer[2].clip = true;
+	CHECK(clipBase(1) == 0 && clipBase(2) == 0 && clipBase(3) == -1 && clipBase(0) == -1);
+	CHECK(clipTop(0) == 3 && clipTop(1) == 2 && clipTop(3) == 4);
+	CHECK(pickColor(0, 0) == 0x0000FF && pickColor(1, 0) == 0xFFFFFF);
+	layer[0].hidden = true;
+	CHECK(!layerSeen(1) && pickColor(0, 0) == 0xFFFFFF);
+	layer[0].hidden = false;
+	layer[0].opacity = 128;                            // a recortada esmaece junto
+	CHECK(layerAlpha(1, 0, 0) == 128);
+	layer[0].opacity = 255;
+	layer[0].mask = calloc(2, 1);
+	CHECK(pickColor(0, 0) == 0xFFFFFF);
+	layer[0].mask[0] = 255;
+	layer[1].mask = calloc(2, 1);
+	CHECK(pickColor(0, 0) == 0xFF0000);
+
+	// composto por retangulo, da o mesmo que inteiro
+	CHECK(docFresh(16, 12, 3));
+	noise(0); noise(1);
+	layer[1].blend = BL_SCREEN;
+	u32 whole[16 * 12], under[16 * 12], part[16 * 12];
+	composeRect(whole, NULL, true, 0, 3, 0, 0, 16, 12);
+	composeRect(under, NULL, true, 0, 1, 0, 0, 16, 12);
+	composeRect(part, under, false, 1, 3, 0, 0, 16, 12);
+	CHECK(!memcmp(whole, part, sizeof whole));
+	memset(part, 0, sizeof part);
+	composeRect(part, under, false, 1, 3, 3, 2, 9, 7);
+	for (int y = 0; y < 12; y++)
+		for (int x = 0; x < 16; x++)
+			CHECK(part[y * 16 + x] == (x >= 3 && x < 9 && y >= 2 && y < 7 ? whole[y * 16 + x] : 0));
+}
+
+static void testName(void)
+{
+	char out[LAYER_NAME + 1];
+	nameCopy(out, "abc");
+	CHECK(!strcmp(out, "abc") && !out[LAYER_NAME]);
+	nameCopy(out, "a\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7\xC3\xA7");
+	CHECK(strlen(out) == 23);                          // nao parte a ultima letra
 }
 
 // O flatten de antes da fase 0, para comparar byte a byte.
@@ -451,6 +679,7 @@ static void testCompose(void)
 		CHECK(!memcmp(a, b, n * 4));
 	}
 	layer[2].hidden = false;
+	flatten(a);
 	CHECK(pickColor(7, 5) == ((u32)a[(5 * 320 + 7) * 4] << 16 | (u32)a[(5 * 320 + 7) * 4 + 1] << 8 | a[(5 * 320 + 7) * 4 + 2]));
 
 	// o grupo de camadas da tela (composto antes, sobre transparente) da quase
@@ -462,7 +691,8 @@ static void testCompose(void)
 	int worst = 0;
 	for (size_t i = 0; i < n; i++) {
 		u32 r = 255, g = 255, bl = 255;
-		overOpaque(run[i], 255, &r, &g, &bl);
+		u32 c = blendOver(0xFFFFFFFFu, run[i], run[i] & 0xFF, BL_NORMAL);
+		r = c >> 24; g = (c >> 16) & 0xFF; bl = (c >> 8) & 0xFF;
 		int d = abs((int)r - a[i * 4]), e = abs((int)g - a[i * 4 + 1]), f = abs((int)bl - a[i * 4 + 2]);
 		if (d > worst) worst = d;
 		if (e > worst) worst = e;
@@ -517,7 +747,12 @@ int main(void)
 	testUndoPixels();
 	testUndoLimit();
 	testUndoVector();
-	testUndoSwap();
+	testOps();
+	testMerge();
+	testUndoGroups();
+	testBlend();
+	testClipMask();
+	testName();
 	testCompose();
 	testThumb();
 	testLimits();

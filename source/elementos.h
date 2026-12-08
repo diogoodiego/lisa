@@ -157,7 +157,7 @@ static void elemInput(u32 kDown)
 		elemAction(t.px / EL_BTN < EA_N ? t.px / EL_BTN : EA_N - 1);
 	} else if (t.py < EL_TOP) {
 		if (t.px >= 282)      elemClose();
-		else if (t.px >= 246) layerToggleLock();
+		else if (t.px >= 246) opToggle(active, LF_LOCKED);
 		else if (t.px >= 210) elemScrollBy(1);
 		else if (t.px >= 174) elemScrollBy(-1);
 	} else {
